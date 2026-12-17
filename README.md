@@ -87,6 +87,9 @@ is destructive:
 - `write` and `exec` likewise **drain unread data first**, so their
   results contain only post-command output.
 - An empty return (`""`) reliably means "no new byte arrived".
+- Output bytes are decoded as UTF-8 with Perl's default replacement
+  behaviour (`safe_text`): malformed bytes become `U+FFFD` instead of
+  raising errors or leaking raw bytes.
 - Trade-off (accepted): output drained by a `read`/`write` without
   being looked at is gone. A normal boot (400–1,500 lines) fits
   comfortably in a single read.
@@ -101,7 +104,7 @@ is destructive:
 
 | Tool | Arguments | Behaviour |
 |---|---|---|
-| `exec` | `command` (required), `prompt_regex` (default `[$#>] $`), `timeout_ms` (default `5000`) | Drains stale output, sends `command\n`, waits until the prompt regex matches at the **end** of the output (trailing whitespace/ANSI escapes after the prompt are allowed — BusyBox ash emits `ESC[6n` after its prompt) or `timeout_ms` expires, returns all post-command output. `structuredContent.timed_out` says which happened. The fast path for `ls`, `cat`, `systemctl status`, … |
+| `exec` | `command` (required), `timeout_ms` (default `5000`) | Drains stale output, sends `command\n`, waits until the fixed shell prompt (`[$#>] ` at the end of output; trailing whitespace/ANSI escapes such as BusyBox `ESC[6n` are allowed) or `timeout_ms` expires. Returns the output with the echoed command and trailing prompt stripped. `structuredContent.timed_out` says whether the prompt was seen. The fast path for `ls`, `cat`, `systemctl status`, … |
 | `write` | `input` (required), `append_newline` (default `false`) | Sends raw characters without waiting for a prompt (Ctrl+C `\x03`, Ctrl+D `\x04`, Enter `\r`, GRUB keys, passwords, `yes/no`). Drains unread output first. `append_newline=true` appends `\n`. |
 | `read` | `wait_ms` (default `1000`), `tail` (default `0`) | Waits up to `wait_ms` for new output, returns the unread output and clears the buffer. `tail>0` returns only the last `tail` lines (still clearing everything). `""` = nothing new. Indispensable for boots and long-running commands. |
 
@@ -157,14 +160,12 @@ Long-lived SSE replaces the old `GET /mcp` stream: send
 `params.notifications.resourceSubscriptions: ["vm://serial/output"]`.
 The server replies with a chunked `text/event-stream` and pushes
 `notifications/resources/updated` (with
-`io.modelcontextprotocol/subscriptionId`) as soon as bytes arrive on
-the VM serial port. Each such notification also carries the newly
-arrived output itself in `params.text`, so a subscriber receives
-each answer pushed as it arrives and never has to poll `read`.
-Pushing does not consume the unread buffer — `read` /
-`resources/read` still own consumption. The three tools remain pure
-request/response. On shutdown the stream ends with
-a graceful `subscriptions/listen` completion result.
+`io.modelcontextprotocol/subscriptionId` and `uri` only) as a change
+notification whenever bytes arrive on the VM serial port. It carries
+no resource content: use `read` or `resources/read` to fetch (and
+consume) the output. The three tools remain pure request/response.
+On shutdown the stream ends with a graceful `subscriptions/listen`
+completion result.
 
 ## Running
 

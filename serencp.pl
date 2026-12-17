@@ -4,7 +4,7 @@
 use strict;
 use warnings;
 use utf8;
-use Encode qw(encode_utf8 decode_utf8 FB_CROAK);
+use Encode qw(encode_utf8 decode_utf8);
 use JSON::PP qw(decode_json encode_json);
 use MIME::Base64 qw(decode_base64);
 use IO::Socket::INET;
@@ -14,8 +14,9 @@ use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK);
 use Errno qw(EAGAIN EWOULDBLOCK EINTR);
 use Getopt::Long;
 use Time::HiRes qw(sleep time);
-our $VERSION           = "0.2.0";
+our $VERSION           = "0.2.1";
 our $PROTOCOL_VERSION  = "2026-07-28";
+our $PROMPT_END_RE     = qr/(?:[\$#>] )(?:[ \t\r\n]|\x1b\[[0-9;]*[A-Za-z])*\z/s;
 our $MAX_BUFFER_LINES  = 5000;
 our $MAX_BUFFER_BYTES  = 256 * 1024;
 our $AUTO_PORT_TRIES   = 10;    # 4555, 4556, ... when --vmport not given
@@ -77,12 +78,7 @@ sub http_date { strftime("%a, %d %b %Y %H:%M:%S GMT", gmtime(time())) }
 sub safe_text {
     my ($raw) = @_;
     return "" unless defined $raw && length $raw;
-    my $text;
-    eval { $text = decode_utf8($raw, FB_CROAK); 1 } or do {
-        $text = $raw;
-        $text =~ s/([^\x20-\x7E\r\n\t])/sprintf("\\x{%02X}", ord($1))/ge;
-    };
-    return $text;
+    return decode_utf8($raw);    # FB_DEFAULT: malformed bytes -> U+FFFD
 }
 sub buffer_append {
     my ($vm, $bytes) = @_;
@@ -239,12 +235,42 @@ sub complete_pending {
     my $obj = { jsonrpc => "2.0", id => $p->{id}, result => $toolres };
     queue_json_response($fd, 200, $obj, 1);
 }
+sub strip_exec_noise {
+    my ($text, $command) = @_;
+    # Drop the trailing shell prompt line (with whitespace/ANSI tail).
+    $text =~ s/(?:^|\r?\n)[^\r\n]*[\$#>] (?:[ \t\r\n]|\x1b\[[0-9;]*[A-Za-z])*\z//s;
+    # Drop the echoed command at the start (terminal may wrap it with CR/LF).
+    if (defined $command && length $command && length $text) {
+        my ($p, $ci) = (0, 0);
+        my ($len, $clen) = (length $text, length $command);
+        $p++ while $p < $len
+          && (substr($text, $p, 1) eq "\r" || substr($text, $p, 1) eq "\n");
+        while ($p < $len && $ci < $clen) {
+            my $c = substr($text, $p, 1);
+            if ($c eq "\r" || $c eq "\n") {
+                $ci++ if substr($command, $ci, 1) eq "\n";
+                $p++;
+                next;
+            }
+            last unless $c eq substr($command, $ci, 1);
+            $p++;
+            $ci++;
+        }
+        if ($ci == $clen) {
+            $p++ if substr($text, $p, 1) eq "\r";
+            $p++ if substr($text, $p, 1) eq "\n";
+            $text = substr($text, $p);
+        }
+    }
+    return $text;
+}
 sub complete_pending_default {
     my ($p) = @_;
     my $vm   = $p->{vm};
     my $kind = $p->{kind};
     if ($kind eq 'exec') {
         my $out = buffer_drain($vm, 0);
+        $out = strip_exec_noise($out, $p->{command});
         complete_pending($p, tool_result($out, 0,
             { timed_out => ($p->{timed_out} ? JSON::PP::true : JSON::PP::false) }));
     } elsif ($kind eq 'read') {
@@ -322,6 +348,7 @@ sub register_pending {
         timed_out => $extra{timed_out} // 1,
         result_text => $extra{result_text},
         result_is_error => $extra{result_is_error} // 0,
+        command => $extra{command},
     };
     $pending{$fd} = $p;
     return $p;
@@ -362,28 +389,16 @@ sub tool_exec {
     my $command = $args->{command};
     return tool_result("exec: 'command' (string) is required", 1)
       unless defined $command && !ref($command);
-    my $prompt = defined $args->{prompt_regex} ? $args->{prompt_regex}
-               : '[$#>] $';
-    return tool_result("exec: 'prompt_regex' must be a string", 1)
-      if ref($prompt);
     my $timeout_ms = defined $args->{timeout_ms} ? $args->{timeout_ms} : 5000;
     return tool_result("exec: 'timeout_ms' must be a non-negative integer", 1)
       unless "$timeout_ms" =~ /^\d+$/;
-    # Prompt matches at end of output; trailing whitespace/ANSI allowed
-    # (BusyBox emits ESC[6n after its prompt). Drop the pattern's own
-    # trailing '$'/'\z' anchor first; the wrapper enforces end-of-output.
-    my $p = $prompt;
-    $p =~ s/\\z\z//s;
-    $p =~ s/(?<!\\)\$\z//s;
-    my $re = eval { qr/(?:$p)(?:[ \t\r\n]|\x1b\[[0-9;]*[A-Za-z])*\z/s };
-    return tool_result("exec: invalid prompt_regex: $@", 1) if $@ || !$re;
     return tool_result("exec: VM serial socket not connected "
                        . "($vm->{host}:" . join(',', vm_candidates($vm)) . ")", 1)
       unless try_connect_vm($vm);
     drain_stale($vm);
     my $baseline = queue_vm_bytes($vm, encode_utf8("$command\n"));
     register_pending($fd, $id, $vm, 'exec',
-        re => $re, baseline => $baseline,
+        re => $PROMPT_END_RE, baseline => $baseline, command => $command,
         deadline => time() + $timeout_ms / 1000);
     flush_vm_write($vm);
     return { __pending => 1 };
@@ -432,14 +447,13 @@ my %TOOLS = (
     exec => {
         title => "Execute a command on a VM serial console",
         description =>
-          "Send a command to the VM serial shell, wait until prompt_regex "
-          . "reappears at the end of the output or timeout_ms expires, and "
-          . "return only the post-command output (stale unread output is "
-          . "drained first). Default prompt_regex is '[\$#>] \$'. "
-          . "Other requests are not blocked while this waits.",
+          "Send a command to the VM serial shell, wait for the shell "
+          . "prompt ('[\$#>] ' at end of output) or timeout_ms, and return "
+          . "the output with the echoed command and trailing prompt removed "
+          . "(stale unread output is drained first). Other requests are "
+          . "not blocked while this waits.",
         inputSchema => { type => "object", properties => {
             command      => { type => "string", description => "Command to run" },
-            prompt_regex => { type => "string", description => "Perl regex, matched at end of output (default: [\$#>] \$)" },
             timeout_ms   => { type => "integer", description => "Max wait in ms (default: 5000)" },
         }, required => ["command"] },
         handler => \&tool_exec,
@@ -498,14 +512,13 @@ sub handle_request {
                        { name => "serencp", version => $VERSION } },
             instructions =>
               "QEMU VM serial console over TCP (one VM per serencp "
-              . "instance). exec runs a shell command and returns "
-              . "post-command output; write sends raw interactive "
-              . "input; read consumes new unread output (each read/write "
-              . "drains the buffer, so '' means no new bytes arrived). "
-              . "Resource vm://serial/output behaves exactly like the "
-              . "read tool, and subscriptions/listen notifications for "
-              . "it carry the newly arrived output in params.text, so "
-              . "subscribers need not poll.",
+              . "instance). exec runs a shell command and returns its "
+              . "output; write sends raw interactive input; read consumes "
+              . "new unread output (each read/write drains the buffer, so "
+              . "'' means no new bytes arrived). Resource "
+              . "vm://serial/output behaves like read; subscriptions/listen "
+              . "notifications for it are change notifications (uri only), "
+              . "so use read/resources/read to fetch the content.",
             ttlMs => 60000, cacheScope => "public",
         });
     }
@@ -573,9 +586,7 @@ sub decode_header_value {
     my ($v) = @_;
     return $v unless defined $v;
     if ($v =~ /^=\?base64\?(.*)\?=$/s) {
-        my $bytes = decode_base64($1);
-        my $text = eval { decode_utf8($bytes, FB_CROAK) };
-        return defined $text ? $text : $bytes;
+        return safe_text(decode_base64($1));
     }
     return $v;
 }
@@ -672,10 +683,7 @@ sub queue_sse_payload {
     $http_conns{$fd}{outbuf} .= sprintf("%X\r\n%s\r\n", length($payload), $payload);
 }
 sub notify_vm_updated {
-    my ($vm, $chunk_bytes) = @_;
-    # Push new bytes in params.text so subscribers need no polling;
-    # this does not consume the buffer ('read' still owns that).
-    my $chunk_text = safe_text($chunk_bytes // '');
+    my ($vm) = @_;
     my $uri = vm_uri($vm);
     for my $fd (keys %http_conns) {
         my $conn = $http_conns{$fd};
@@ -688,7 +696,6 @@ sub notify_vm_updated {
             params  => {
                 _meta => { 'io.modelcontextprotocol/subscriptionId' => $conn->{sub_id} },
                 uri   => $uri,
-                text  => $chunk_text,
             },
         };
         queue_sse_payload($fd, "event: message\ndata: " . encode_json($msg) . "\n\n");
@@ -697,10 +704,9 @@ sub notify_vm_updated {
 sub flush_notifications {
     return unless length($vm->{notify_buf});
     return if time() < $vm->{notify_at};
-    my $chunk = $vm->{notify_buf};
     $vm->{notify_buf} = '';
     $vm->{notify_at}  = 0;
-    notify_vm_updated($vm, $chunk);
+    notify_vm_updated($vm);
 }
 sub close_http_conn {
     my ($fd) = @_;

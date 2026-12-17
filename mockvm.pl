@@ -83,7 +83,7 @@ sub emit {
 	return 1;
 }
 sub out_line { emit($_[0] . "\r\n") or die "client disconnected\n" }
-sub prompt   { emit("mock login: ") or die "client disconnected\n" }
+sub prompt   { emit("mock login: # ") or die "client disconnected\n" }
 
 sub drain_input {
 	while (!$eof) {
@@ -162,6 +162,7 @@ sub session {
 		while (@pending) {
 			my $text = shift @pending;
 			out_line("you entered: $text") if length $text;
+			wait_for(2) if $text =~ /^\s*slowcmd\b/;
 			prompt();
 		}
 		last if $eof;
