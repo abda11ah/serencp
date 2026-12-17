@@ -1,8 +1,6 @@
 #!/usr/bin/env perl
-# serencp.pl - MCP (2026-07-28) server giving an LLM access to a QEMU VM
-# serial console over a plain TCP socket. No PTY, no Telnet, it never
-# launches/manages QEMU: it is a socket client of an already-running
-# QEMU (-serial tcp::<port>,server,nowait) or of mockvm.pl.
+# serencp.pl - MCP 2026-07-28 server for a QEMU VM serial console over TCP.
+# No PTY/Telnet; socket client only. One VM per instance, async loop.
 use strict;
 use warnings;
 use utf8;
@@ -16,30 +14,31 @@ use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK);
 use Errno qw(EAGAIN EWOULDBLOCK EINTR);
 use Getopt::Long;
 use Time::HiRes qw(sleep time);
-our $VERSION           = "0.1";
+our $VERSION           = "0.2.0";
 our $PROTOCOL_VERSION  = "2026-07-28";
-our $RESOURCE_URI      = "vm://serial/output";
 our $MAX_BUFFER_LINES  = 5000;
 our $MAX_BUFFER_BYTES  = 256 * 1024;
-our $AUTO_PORT_TRIES   = 10;    # 4555, 4556, ... when --port not given
+our $AUTO_PORT_TRIES   = 10;    # 4555, 4556, ... when --vmport not given
 our $MAX_HTTP_BODY     = 1024 * 1024;
+our $NOTIFY_COALESCE_S = 0.02;  # coalesce serial drips into push chunks
 our %options;
+Getopt::Long::Configure('no_auto_abbrev');
 GetOptions(\%options,
-    'port=i',        # VM serial TCP port (explicit: single source of truth)
+    'vmport=i',      # VM serial TCP port (single source of truth)
     'vm-host=s',     # VM serial TCP host, default 127.0.0.1
     'host=s',        # HTTP bind host, default 127.0.0.1
-    'http-port=i',   # MCP HTTP listen port, default 8080 (NOT the VM port)
+    'listenport=i',  # MCP HTTP listen port, default 8080 (NOT a VM port)
     'help',
 ) or exit 1;
 if ($options{help}) {
-    print "Usage: $0 [--port=4555] [--vm-host=127.0.0.1] [--host=127.0.0.1] [--http-port=8080]\n";
-    print "Without --port, ports 4555..4564 are probed in order on (re)connect.\n";
+    print "Usage: $0 [--vmport=4555] [--listenport=8080]  (one VM per instance)\n";
+    print "Without --vmport, ports 4555..4564 are probed in order on (re)connect.\n";
     exit 0;
 }
-our $VM_PORT_EXPLICIT = exists $options{port} ? $options{port} : undef;
+our $VM_PORT_EXPLICIT = exists $options{vmport} ? $options{vmport} : undef;
 our $VM_HOST          = $options{'vm-host'} // '127.0.0.1';
 our $HTTP_HOST        = $options{host}      // '127.0.0.1';
-our $HTTP_PORT        = $options{'http-port'} // 8080;
+our $HTTP_PORT        = $options{listenport} // 8080;
 our $MCP_PATH         = '/mcp';
 use constant {
     MCP_PARSE_ERROR           => -32700,
@@ -50,16 +49,22 @@ use constant {
     MCP_HEADER_MISMATCH       => -32020,
     MCP_UNSUPPORTED_VERSION   => -32022,
 };
-our $running            = 1;
-our $vm_sock;                       # connected VM serial socket (or undef)
-our $vm_port_connected;             # port we actually connected to
-our $vm_next_try         = 0;       # earliest time to (re)try connecting
-our $vm_last_fail_log    = 0;
-our $buffer              = '';      # unread bytes only; every read drains it
-our $buffer_truncated    = '';      # '' or notice fragment when cap dropped data
-our %http_conns;                    # fd => {sock, read_buf, outbuf, ...}
-our $main_select         = IO::Select->new();
-our $vm_select           = IO::Select->new();
+# $vm: { name, host, port (undef=auto-probe), sock,
+#   buffer, truncated, outbuf, next_try, last_fail_log,
+#   notify_buf, notify_at }  -- exactly one VM per instance.
+our $vm = {
+    name => 'serial', host => $VM_HOST, port => $VM_PORT_EXPLICIT,
+    sock => undef,
+    buffer => '', truncated => '', outbuf => '',
+    next_try => 0, last_fail_log => 0,
+    notify_buf => '', notify_at => 0,
+};
+our %pending;          # http fd => pending tool request state machine
+our $pending_seq = 0;
+our %http_conns;       # fd => {sock, read_buf, outbuf, ...}
+our $main_select = IO::Select->new();
+our $running     = 1;
+sub vm_uri { return "vm://$_[0]{name}/output"; }
 sub debug { print STDERR "[serencp $$] $_[0]\n"; }
 sub set_nonblocking {
     my ($fh) = @_;
@@ -68,7 +73,7 @@ sub set_nonblocking {
     fcntl($fh, F_SETFL, $flags | O_NONBLOCK);
 }
 sub http_date { strftime("%a, %d %b %Y %H:%M:%S GMT", gmtime(time())) }
-# --- text / buffer -------------------------------------------------------
+# --- text / per-VM buffer ---------------------------------------------------
 sub safe_text {
     my ($raw) = @_;
     return "" unless defined $raw && length $raw;
@@ -80,33 +85,34 @@ sub safe_text {
     return $text;
 }
 sub buffer_append {
-    my ($bytes) = @_;
+    my ($vm, $bytes) = @_;
     return unless defined $bytes && length $bytes;
-    $buffer .= $bytes;
-    if (length($buffer) > $MAX_BUFFER_BYTES) {
-        substr($buffer, 0, length($buffer) - $MAX_BUFFER_BYTES, '');
-        $buffer_truncated = "only the last $MAX_BUFFER_BYTES bytes are shown";
+    $vm->{buffer} .= $bytes;
+    if (length($vm->{buffer}) > $MAX_BUFFER_BYTES) {
+        substr($vm->{buffer}, 0,
+               length($vm->{buffer}) - $MAX_BUFFER_BYTES, '');
+        $vm->{truncated} = "only the last $MAX_BUFFER_BYTES bytes are shown";
     }
-    my $lines = () = $buffer =~ /\n/g;
+    my $lines = () = $vm->{buffer} =~ /\n/g;
     if ($lines > $MAX_BUFFER_LINES) {
         my $drop = $lines - $MAX_BUFFER_LINES;
         while ($drop-- > 0) {
-            my $i = index($buffer, "\n");
+            my $i = index($vm->{buffer}, "\n");
             last if $i < 0;
-            substr($buffer, 0, $i + 1, '');
+            substr($vm->{buffer}, 0, $i + 1, '');
         }
-        $buffer_truncated = "only the last $MAX_BUFFER_LINES lines are shown";
+        $vm->{truncated} = "only the last $MAX_BUFFER_LINES lines are shown";
     }
 }
 # Consume-and-flush: return buffered output, then clear everything.
 # With $tail > 0 return only the last $tail lines (still clearing all).
 sub buffer_drain {
-    my ($tail) = @_;
+    my ($vm, $tail) = @_;
     $tail //= 0;
-    my $raw       = $buffer;
-    my $truncated = $buffer_truncated;
-    $buffer            = '';
-    $buffer_truncated  = '';
+    my $raw       = $vm->{buffer};
+    my $truncated = $vm->{truncated};
+    $vm->{buffer}    = '';
+    $vm->{truncated} = '';
     my $text = safe_text($raw);
     if ($tail > 0) {
         my @lines = split(/(?<=\n)/, $text);
@@ -116,130 +122,216 @@ sub buffer_drain {
     $text = "[⚠️ Buffer full: $truncated]\n" . $text if length $truncated;
     return $text;
 }
-sub buffer_discard { $buffer = ''; $buffer_truncated = ''; return; }
-# --- VM serial TCP socket -------------------------------------------------
+sub buffer_discard {
+    my ($vm) = @_;
+    $vm->{buffer} = '';
+    $vm->{truncated} = '';
+    return;
+}
+# --- VM serial TCP sockets --------------------------------------------------
 sub vm_candidates {
-    return ($VM_PORT_EXPLICIT) if defined $VM_PORT_EXPLICIT;
+    my ($vm) = @_;
+    return ($vm->{port}) if defined $vm->{port};
     return (4555 .. 4555 + $AUTO_PORT_TRIES - 1);
 }
 sub try_connect_vm {
-    return 1 if $vm_sock;
-    for my $port (vm_candidates()) {
+    my ($vm) = @_;
+    return 1 if $vm->{sock};
+    for my $port (vm_candidates($vm)) {
         my $sock = IO::Socket::INET->new(
-            PeerAddr => $VM_HOST, PeerPort => $port,
+            PeerAddr => $vm->{host}, PeerPort => $port,
             Proto => 'tcp', Timeout => 2,
         );
         if ($sock) {
             set_nonblocking($sock);
-            $vm_sock            = $sock;
-            $vm_port_connected = $port;
+            $vm->{sock} = $sock;
             $main_select->add($sock);
-            $vm_select->add($sock);
-            debug("connected to VM serial at $VM_HOST:$port"
-                  . (defined $VM_PORT_EXPLICIT ? " (explicit --port)"
-                     : " (auto-probed, --port not given)"));
+            debug("connected to VM serial at $vm->{host}:$port"
+                  . (defined $vm->{port} ? " (explicit port)"
+                     : " (auto-probed)"));
             return 1;
         }
     }
     my $now = time();
-    if ($now - $vm_last_fail_log >= 5) {
-        $vm_last_fail_log = $now;
-        my @c = vm_candidates();
-        debug("no VM serial listener at $VM_HOST:" . join(',', @c)
-              . " yet; retrying");
+    if ($now - $vm->{last_fail_log} >= 5) {
+        $vm->{last_fail_log} = $now;
+        debug("no VM serial listener at $vm->{host}:"
+              . join(',', vm_candidates($vm)) . " yet; retrying");
     }
-    $vm_next_try = $now + 1;
+    $vm->{next_try} = $now + 1;
     return 0;
 }
 sub close_vm {
-    return unless $vm_sock;
-    eval { $main_select->remove($vm_sock) };
-    eval { $vm_select->remove($vm_sock) };
-    eval { close($vm_sock) };
-    $vm_sock            = undef;
-    $vm_port_connected  = undef;
-    $vm_next_try        = time() + 0.5;
+    my ($vm, $fail_pendings) = @_;
+    $fail_pendings //= 1;
+    return unless $vm->{sock};
+    eval { $main_select->remove($vm->{sock}) };
+    eval { close($vm->{sock}) };
+    $vm->{sock}   = undef;
+    $vm->{outbuf} = '';
+    $vm->{next_try}       = time() + 0.5;
     debug("VM serial connection closed; will reconnect");
+    fail_vm_pendings($vm) if $fail_pendings;
 }
-# Read available bytes into the unread buffer. Blocks up to $timeout
-# waiting for the first chunk. Returns bytes read (0 = none / -1 = closed).
-sub pump_vm {
-    my ($timeout) = @_;
-    $timeout //= 0;
-    return 0 unless $vm_sock;
-    if ($timeout > 0) {
-        my @r = $vm_select->can_read($timeout);
-        return 0 unless @r;
-    }
+# Read available bytes (non-blocking, bounded), queue a coalesced
+# subscription notification, and run pending-request checks.
+sub pump_vm_ready {
+    my ($vm) = @_;
+    return 0 unless $vm->{sock};
     my $total = 0;
-    my $chunk = '';
-    my $first = 1;
-    while (1) {
-        # After the first chunk, keep collecting until the guest goes
-        # quiet for 20ms (serial output drips in a few bytes at a time):
-        # subscription notifications then carry readable chunks instead
-        # of one event per handful of bytes.
-        if (!$first) {
-            my @r = $vm_select->can_read(0.02);
-            last unless @r;
-        }
-        $first = 0;
+    while ($total < 65536) {
         my $buf;
-        my $n = sysread($vm_sock, $buf, 16384);
+        my $n = sysread($vm->{sock}, $buf, 16384);
         if (!defined $n) {
             last if $!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR};
-            close_vm();
+            close_vm($vm);
             return -1;
         }
-        if ($n == 0) { close_vm(); return -1; }
-        buffer_append($buf);
-        $chunk .= $buf;
+        if ($n == 0) { close_vm($vm); return -1; }
+        buffer_append($vm, $buf);
+        if (!length($vm->{notify_buf})) {
+            $vm->{notify_at} = time() + $NOTIFY_COALESCE_S;
+        }
+        $vm->{notify_buf} .= $buf;
         $total += $n;
-        last if $total >= 65536;
     }
-    notify_vm_updated($chunk) if $total > 0;
+    on_vm_data($vm) if $total > 0;
     return $total;
 }
-sub send_vm {
-    my ($bytes) = @_;
-    return 0 unless try_connect_vm();
-    my $sel   = IO::Select->new($vm_sock);
-    my $off   = 0;
-    my $start = time();
-    while ($off < length($bytes)) {
-        my $w = syswrite($vm_sock, $bytes, length($bytes) - $off, $off);
-        if (defined $w) { $off += $w; next; }
-        if ($!{EINTR} || $!{EAGAIN} || $!{EWOULDBLOCK}) {
-            return 0 if time() - $start >= 5;
-            $sel->can_write(0.05);
+sub flush_vm_write {
+    my ($vm) = @_;
+    return 0 unless $vm->{sock};
+    while (length($vm->{outbuf})) {
+        my $w = syswrite($vm->{sock}, $vm->{outbuf});
+        if (defined $w) {
+            substr($vm->{outbuf}, 0, $w, '') if $w > 0;
+            last if $w == 0;
             next;
         }
-        close_vm();
+        last if $!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR};
+        close_vm($vm);
         return 0;
     }
+    process_write_completions($vm);
     return 1;
 }
-# Pump until the buffer is non-empty or the deadline passes.
-# Also flushes pending HTTP/SSE output while waiting.
-sub wait_for_buffer {
-    my ($deadline) = @_;
-    while (!length($buffer) && time() < $deadline) {
-        if (!$vm_sock) {
-            try_connect_vm();
-            unless ($vm_sock) {
-                flush_http_writes();
-                sleep(0.05);
-                next;
+sub queue_vm_bytes {
+    my ($vm, $bytes) = @_;
+    my $baseline = length($vm->{outbuf});
+    $vm->{outbuf} .= $bytes;
+    return $baseline;
+}
+# --- pending-request state machines ------------------------------------------
+sub pendings_for_vm {
+    my ($vm) = @_;
+    return sort { $a->{seq} <=> $b->{seq} }
+           grep { $_->{vm} == $vm } values %pending;
+}
+sub has_exec_pending {
+    my ($vm) = @_;
+    return grep { $_->{kind} eq 'exec' } pendings_for_vm($vm);
+}
+sub complete_pending {
+    my ($p, $toolres) = @_;
+    my $fd = $p->{fd};
+    delete $pending{$fd};
+    return unless exists $http_conns{$fd};
+    my $obj = { jsonrpc => "2.0", id => $p->{id}, result => $toolres };
+    queue_json_response($fd, 200, $obj, 1);
+}
+sub complete_pending_default {
+    my ($p) = @_;
+    my $vm   = $p->{vm};
+    my $kind = $p->{kind};
+    if ($kind eq 'exec') {
+        my $out = buffer_drain($vm, 0);
+        complete_pending($p, tool_result($out, 0,
+            { timed_out => ($p->{timed_out} ? JSON::PP::true : JSON::PP::false) }));
+    } elsif ($kind eq 'read') {
+        complete_pending($p, tool_result(buffer_drain($vm, $p->{tail}), 0));
+    } elsif ($kind eq 'write') {
+        complete_pending($p, tool_result($p->{result_text}, $p->{result_is_error}));
+    }
+    return;
+}
+sub fail_vm_pendings {
+    my ($vm) = @_;
+    for my $p (pendings_for_vm($vm)) {
+        if ($p->{kind} eq 'write') {
+            $p->{result_text}     = "write: VM serial connection lost while sending";
+            $p->{result_is_error} = 1;
+        } elsif ($p->{kind} eq 'exec') {
+            $p->{timed_out} = 1;
+        }
+        complete_pending_default($p);
+    }
+}
+sub process_write_completions {
+    my ($vm) = @_;
+    my $len = length($vm->{outbuf});
+    for my $p (pendings_for_vm($vm)) {
+        next unless exists $pending{$p->{fd}};
+        next if $len > $p->{baseline};
+        if ($p->{kind} eq 'write') {
+            complete_pending_default($p);
+        } elsif ($p->{kind} eq 'exec' && ($p->{phase} // '') eq 'sending') {
+            $p->{phase} = 'active';
+            buffer_discard($vm);   # drop anything that arrived while queued
+        }
+    }
+}
+sub on_vm_data {
+    my ($vm) = @_;
+    for my $p (pendings_for_vm($vm)) {
+        next unless exists $pending{$p->{fd}};
+        next unless $vm->{sock} || $p->{kind} ne 'write';
+        if ($p->{kind} eq 'read') {
+            complete_pending_default($p) if length($vm->{buffer});
+        } elsif ($p->{kind} eq 'exec') {
+            next if ($p->{phase} // '') ne 'active';
+            if (length($vm->{buffer})
+                && safe_text($vm->{buffer}) =~ $p->{re}) {
+                $p->{timed_out} = 0;
+                complete_pending_default($p);
             }
         }
-        my $left = $deadline - time();
-        last if $left <= 0;
-        pump_vm($left);
-        flush_http_writes();
     }
-    return length($buffer) ? 1 : 0;
 }
-# --- JSON-RPC helpers -----------------------------------------------------
+sub expire_pendings {
+    my $now = time();
+    for my $p (sort { $a->{seq} <=> $b->{seq} } values %pending) {
+        next unless exists $pending{$p->{fd}};
+        next if $now < $p->{deadline};
+        if ($p->{kind} eq 'write') {
+            $p->{result_text}     = "write: timed out sending to VM serial";
+            $p->{result_is_error} = 1;
+        } elsif ($p->{kind} eq 'exec') {
+            $p->{timed_out} = 1;
+        }
+        complete_pending_default($p);
+    }
+}
+sub register_pending {
+    my ($fd, $id, $vm, $kind, %extra) = @_;
+    my $p = {
+        fd => $fd, id => $id, vm => $vm, kind => $kind,
+        seq => ++$pending_seq, phase => 'sending',
+        deadline => $extra{deadline} // (time() + 30),
+        re => $extra{re}, tail => $extra{tail} // 0,
+        baseline => $extra{baseline} // 0,
+        timed_out => $extra{timed_out} // 1,
+        result_text => $extra{result_text},
+        result_is_error => $extra{result_is_error} // 0,
+    };
+    $pending{$fd} = $p;
+    return $p;
+}
+sub drain_stale {
+    my ($vm) = @_;
+    pump_vm_ready($vm);    # capture wire bytes, then drain stale
+    buffer_discard($vm) unless has_exec_pending($vm);
+}
+# --- JSON-RPC helpers ---------------------------------------------------------
 sub jsonrpc_error {
     my ($id, $code, $message, $data) = @_;
     my $obj = { jsonrpc => "2.0", id => $id,
@@ -262,9 +354,11 @@ sub tool_result {
     $r->{structuredContent} = $structured if defined $structured;
     return $r;
 }
-# --- tools (exactly three) -------------------------------------------------
+# --- tools (exactly three) -----------------------------------------------------
+# Handlers return a tool_result (complete now) or {__pending=>1} (response
+# is queued later by complete_pending as data/timers advance the loop).
 sub tool_exec {
-    my ($args) = @_;
+    my ($args, $fd, $id) = @_;
     my $command = $args->{command};
     return tool_result("exec: 'command' (string) is required", 1)
       unless defined $command && !ref($command);
@@ -275,80 +369,74 @@ sub tool_exec {
     my $timeout_ms = defined $args->{timeout_ms} ? $args->{timeout_ms} : 5000;
     return tool_result("exec: 'timeout_ms' must be a non-negative integer", 1)
       unless "$timeout_ms" =~ /^\d+$/;
-    # Match at the end of the output, allowing trailing whitespace and
-    # ANSI escape sequences after the prompt (e.g. BusyBox ash on Alpine
-    # emits ESC[6n, a cursor-position query, right after the prompt).
-    # A trailing '$'/'\z' anchor inside the caller's pattern is dropped
-    # first (the wrapper enforces end-of-output itself); otherwise the
-    # pattern's own '$' would fail before the trailing escapes.
+    # Prompt matches at end of output; trailing whitespace/ANSI allowed
+    # (BusyBox emits ESC[6n after its prompt). Drop the pattern's own
+    # trailing '$'/'\z' anchor first; the wrapper enforces end-of-output.
     my $p = $prompt;
     $p =~ s/\\z\z//s;
     $p =~ s/(?<!\\)\$\z//s;
     my $re = eval { qr/(?:$p)(?:[ \t\r\n]|\x1b\[[0-9;]*[A-Za-z])*\z/s };
     return tool_result("exec: invalid prompt_regex: $@", 1) if $@ || !$re;
     return tool_result("exec: VM serial socket not connected "
-                       . "($VM_HOST:" . join(',', vm_candidates()) . ")", 1)
-      unless try_connect_vm();
-    pump_vm(0);            # capture anything already on the wire...
-    buffer_discard();      # ...then drain stale unread output
-    unless (send_vm(encode_utf8("$command\n"))) {
-        return tool_result("exec: failed to write command to VM serial", 1);
-    }
-    my $deadline  = time() + $timeout_ms / 1000;
-    my $timed_out = 1;
-    while (time() < $deadline) {
-        my $left = $deadline - time();
-        my $n = pump_vm($left);
-        flush_http_writes();
-        last if $n == -1 && !$vm_sock;
-        if (length($buffer) && safe_text($buffer) =~ $re) {
-            $timed_out = 0;
-            last;
-        }
-    }
-    my $out = buffer_drain(0);
-    return tool_result($out, 0,
-        { timed_out => $timed_out ? JSON::PP::true : JSON::PP::false });
+                       . "($vm->{host}:" . join(',', vm_candidates($vm)) . ")", 1)
+      unless try_connect_vm($vm);
+    drain_stale($vm);
+    my $baseline = queue_vm_bytes($vm, encode_utf8("$command\n"));
+    register_pending($fd, $id, $vm, 'exec',
+        re => $re, baseline => $baseline,
+        deadline => time() + $timeout_ms / 1000);
+    flush_vm_write($vm);
+    return { __pending => 1 };
 }
 sub tool_write {
-    my ($args) = @_;
+    my ($args, $fd, $id) = @_;
     my $input = $args->{input};
     $input = $args->{text} if !defined $input && defined $args->{text};
     return tool_result("write: 'input' (string) is required", 1)
       unless defined $input && !ref($input);
     my $append = $args->{append_newline} ? 1 : 0;
     return tool_result("write: VM serial socket not connected "
-                       . "($VM_HOST:" . join(',', vm_candidates()) . ")", 1)
-      unless try_connect_vm();
-    pump_vm(0);
-    buffer_discard();      # every write drains unread data first
+                       . "($vm->{host}:" . join(',', vm_candidates($vm)) . ")", 1)
+      unless try_connect_vm($vm);
+    drain_stale($vm);      # every write drains unread data first
     my $bytes = encode_utf8($append ? "$input\n" : $input);
-    return tool_result(sprintf("write: failed to send %d byte(s)", length($bytes)), 1)
-      unless send_vm($bytes);
-    return tool_result(sprintf("written %d byte(s)", length($bytes)), 0);
+    my $baseline = queue_vm_bytes($vm, $bytes);
+    register_pending($fd, $id, $vm, 'write',
+        baseline => $baseline, deadline => time() + 10,
+        result_text => sprintf("written %d byte(s)", length($bytes)),
+        result_is_error => 0);
+    flush_vm_write($vm);
+    return { __pending => 1 };
 }
 sub tool_read {
-    my ($args) = @_;
+    my ($args, $fd, $id) = @_;
     my $wait_ms = defined $args->{wait_ms} ? $args->{wait_ms} : 1000;
     my $tail    = defined $args->{tail}    ? $args->{tail}    : 0;
     return tool_result("read: 'wait_ms' must be a non-negative integer", 1)
       unless "$wait_ms" =~ /^\d+$/;
     return tool_result("read: 'tail' must be a non-negative integer", 1)
       unless "$tail" =~ /^\d+$/;
-    if (!length($buffer) && $wait_ms > 0) {
-        wait_for_buffer(time() + $wait_ms / 1000);
+    pump_vm_ready($vm);
+    if (length($vm->{buffer}) || !exists $pending{$fd} && $wait_ms == 0) {
+        return tool_result(buffer_drain($vm, $tail + 0), 0);
     }
-    my $out = buffer_drain($tail + 0);
-    return tool_result($out, 0);
+    if (!exists $pending{$fd}) {
+        register_pending($fd, $id, $vm, 'read',
+            tail => $tail + 0,
+            deadline => time() + $wait_ms / 1000);
+        return { __pending => 1 };
+    }
+    return { __pending => 1 };
 }
 my %TOOLS = (
     exec => {
-        title => "Execute a command on the VM serial console",
+        title => "Execute a command on a VM serial console",
         description =>
           "Send a command to the VM serial shell, wait until prompt_regex "
           . "reappears at the end of the output or timeout_ms expires, and "
           . "return only the post-command output (stale unread output is "
-          . "drained first). Default prompt_regex is '[\$#>] \$'.",
+          . "drained first). Default prompt_regex is '[\$#>] \$'. "
+          . "Other requests are not blocked while this waits.",
         inputSchema => { type => "object", properties => {
             command      => { type => "string", description => "Command to run" },
             prompt_regex => { type => "string", description => "Perl regex, matched at end of output (default: [\$#>] \$)" },
@@ -357,7 +445,7 @@ my %TOOLS = (
         handler => \&tool_exec,
     },
     write => {
-        title => "Write raw input to the VM serial console",
+        title => "Write raw input to a VM serial console",
         description =>
           "Send raw characters (Ctrl+C, Enter, password, GRUB keys, ...) "
           . "without waiting for a prompt. Drains unread output first. "
@@ -381,9 +469,9 @@ my %TOOLS = (
         handler => \&tool_read,
     },
 );
-# --- MCP 2026-07-28 request handling ---------------------------------------
+# --- MCP 2026-07-28 request handling -------------------------------------------
 sub handle_request {
-    my ($req) = @_;
+    my ($req, $fd) = @_;
     return jsonrpc_error(undef, MCP_INVALID_REQUEST, "Invalid Request: body must be an object")
       if !$req || ref($req) ne 'HASH';
     my $id     = $req->{id};
@@ -409,13 +497,15 @@ sub handle_request {
             _meta => { 'io.modelcontextprotocol/serverInfo' =>
                        { name => "serencp", version => $VERSION } },
             instructions =>
-              "QEMU VM serial console over TCP. exec runs a shell command and "
-              . "returns post-command output; write sends raw interactive "
+              "QEMU VM serial console over TCP (one VM per serencp "
+              . "instance). exec runs a shell command and returns "
+              . "post-command output; write sends raw interactive "
               . "input; read consumes new unread output (each read/write "
               . "drains the buffer, so '' means no new bytes arrived). "
-              . "Resource $RESOURCE_URI behaves exactly like the read tool; "
-              . "subscriptions/listen notifications for it carry the newly "
-              . "arrived output in params.text, so subscribers need not poll.",
+              . "Resource vm://serial/output behaves exactly like the "
+              . "read tool, and subscriptions/listen notifications for "
+              . "it carry the newly arrived output in params.text, so "
+              . "subscribers need not poll.",
             ttlMs => 60000, cacheScope => "public",
         });
     }
@@ -439,16 +529,17 @@ sub handle_request {
         my $args = $params->{arguments} // {};
         return jsonrpc_error($id, MCP_INVALID_PARAMS, "Invalid params: arguments must be an object")
           if ref($args) ne 'HASH';
-        my $res = $tool->{handler}->($args);
+        my $res = $tool->{handler}->($args, $fd, $id);
+        return $res if $res->{__pending};
         return { jsonrpc => "2.0", id => $id, result => $res };
     }
     if ($method eq 'resources/list') {
         return result_obj($id, {
             resources => [{
-                uri => $RESOURCE_URI, name => "VM serial console output",
-                description => "Unread QEMU serial console output. Reading it "
-                             . "consumes and clears the buffer, exactly like "
-                             . "the read tool.",
+                uri => vm_uri($vm), name => "VM serial console output",
+                description => "Unread QEMU serial console output. "
+                             . "Reading it consumes and clears the buffer, "
+                             . "exactly like the read tool.",
                 mimeType => "text/plain",
             }],
             ttlMs => 0, cacheScope => "private",
@@ -461,10 +552,10 @@ sub handle_request {
         return jsonrpc_error($id, MCP_INVALID_PARAMS, "Invalid params: uri required")
           unless defined $uri && length($uri);
         return jsonrpc_error($id, MCP_METHOD_NOT_FOUND, "Resource not found: $uri")
-          if $uri ne $RESOURCE_URI;
+          unless $uri eq vm_uri($vm);
         # Same consume-and-flush semantics as the read tool (shared drain).
-        pump_vm(0);
-        my $text = buffer_drain(0);
+        pump_vm_ready($vm);
+        my $text = buffer_drain($vm, 0);
         return result_obj($id, {
             contents => [{ uri => $uri, mimeType => "text/plain", text => $text }],
             ttlMs => 0, cacheScope => "private",
@@ -537,7 +628,7 @@ sub validate_headers {
     }
     return (0, undef);
 }
-# --- HTTP layer -------------------------------------------------------------
+# --- HTTP layer -----------------------------------------------------------------
 sub queue_http_response {
     my ($fd, $status, $reason, $headers, $body, $close) = @_;
     return unless exists $http_conns{$fd};
@@ -573,9 +664,6 @@ sub http_status_for {
     return 200 unless $obj && $obj->{error};
     my $code = $obj->{error}{code} // 0;
     return 404 if $code == MCP_METHOD_NOT_FOUND;
-    return 400 if $code == MCP_HEADER_MISMATCH || $code == MCP_UNSUPPORTED_VERSION
-               || $code == MCP_PARSE_ERROR  || $code == MCP_INVALID_REQUEST
-               || $code == MCP_INVALID_PARAMS;
     return 400;
 }
 sub queue_sse_payload {
@@ -584,31 +672,39 @@ sub queue_sse_payload {
     $http_conns{$fd}{outbuf} .= sprintf("%X\r\n%s\r\n", length($payload), $payload);
 }
 sub notify_vm_updated {
-    my ($chunk_bytes) = @_;
-    # Push the newly arrived bytes themselves in the notification, so a
-    # subscriber gets each answer as it arrives and never has to poll
-    # 'read'. This does NOT consume the unread buffer: 'read' /
-    # 'resources/read' still own consumption (consume-and-flush).
+    my ($vm, $chunk_bytes) = @_;
+    # Push new bytes in params.text so subscribers need no polling;
+    # this does not consume the buffer ('read' still owns that).
     my $chunk_text = safe_text($chunk_bytes // '');
+    my $uri = vm_uri($vm);
     for my $fd (keys %http_conns) {
         my $conn = $http_conns{$fd};
         next unless $conn->{sse};
         my $subs = $conn->{resource_subscriptions} or next;
-        next unless grep { $_ eq $RESOURCE_URI } @$subs;
+        next unless grep { $_ eq $uri } @$subs;
         my $msg = {
             jsonrpc => "2.0",
             method  => "notifications/resources/updated",
             params  => {
                 _meta => { 'io.modelcontextprotocol/subscriptionId' => $conn->{sub_id} },
-                uri   => $RESOURCE_URI,
+                uri   => $uri,
                 text  => $chunk_text,
             },
         };
         queue_sse_payload($fd, "event: message\ndata: " . encode_json($msg) . "\n\n");
     }
 }
+sub flush_notifications {
+    return unless length($vm->{notify_buf});
+    return if time() < $vm->{notify_at};
+    my $chunk = $vm->{notify_buf};
+    $vm->{notify_buf} = '';
+    $vm->{notify_at}  = 0;
+    notify_vm_updated($vm, $chunk);
+}
 sub close_http_conn {
     my ($fd) = @_;
+    delete $pending{$fd};
     my $conn = delete $http_conns{$fd} or return;
     eval { $main_select->remove($conn->{sock}) } if $conn->{sock};
     eval { close($conn->{sock}) } if $conn->{sock};
@@ -694,13 +790,15 @@ sub handle_http_request {
         start_sse_subscription($fd, $payload);
         return;
     }
-    my $response = eval { handle_request($payload) };
+    my $response = eval { handle_request($payload, $fd) };
     if ($@) {
+        delete $pending{$fd};
         queue_json_response($fd, 400,
             jsonrpc_error(ref($payload) eq 'HASH' ? $payload->{id} : undef,
                           MCP_INTERNAL_ERROR, "Internal error", "$@"), 1);
         return;
     }
+    return if $response && $response->{__pending};   # completed by the loop
     if ($response) {
         queue_json_response($fd, http_status_for($response), $response, 1);
     } else {
@@ -747,6 +845,21 @@ sub extract_http_request {
     return { method => $conn->{method}, target => $conn->{target},
              headers => $conn->{headers}, body => $body };
 }
+sub loop_timeout {
+    my $timeout = 0.05;
+    my $now = time();
+    my $consider = sub {
+        my ($at) = @_;
+        return unless defined $at;
+        my $left = $at - $now;
+        $timeout = $left if $left >= 0 && $left < $timeout;
+    };
+    $consider->($_->{deadline}) for values %pending;
+    $consider->($vm->{notify_at}) if length($vm->{notify_buf});
+    $consider->($vm->{next_try})  unless $vm->{sock};
+    $timeout = 0.001 if $timeout < 0.001;
+    return $timeout;
+}
 sub start_http_mcp_server {
     $SIG{INT}  = sub { $running = 0 };
     $SIG{TERM} = sub { $running = 0 };
@@ -759,13 +872,11 @@ sub start_http_mcp_server {
     $main_select->add($server);
     my $server_fd = fileno($server);
     debug("MCP $PROTOCOL_VERSION server on http://$HTTP_HOST:$HTTP_PORT$MCP_PATH"
-          . " (VM serial: $VM_HOST:"
-          . (defined $VM_PORT_EXPLICIT ? $VM_PORT_EXPLICIT
-             : "auto 4555-$AUTO_PORT_TRIES") . ")");
-    try_connect_vm();
+          . " (VM serial: $vm->{host}:"
+          . (defined $vm->{port} ? $vm->{port} : 'auto4555+') . ")");
+    try_connect_vm($vm);
     while ($running) {
-        if (!$vm_sock && time() >= $vm_next_try) { try_connect_vm(); }
-        for my $fh ($main_select->can_read(0.05)) {
+        for my $fh ($main_select->can_read(loop_timeout())) {
             my $fd = fileno($fh);
             next unless defined $fd;
             if ($fd == $server_fd) {
@@ -780,8 +891,8 @@ sub start_http_mcp_server {
                 }
                 next;
             }
-            if ($vm_sock && $fd == fileno($vm_sock)) {
-                pump_vm(0);
+            if ($vm->{sock} && $fd == fileno($vm->{sock})) {
+                pump_vm_ready($vm);
                 next;
             }
             if (exists $http_conns{$fd}) {
@@ -807,7 +918,12 @@ sub start_http_mcp_server {
                 next;
             }
         }
+        flush_vm_write($vm);
+        expire_pendings();
+        flush_notifications();
         flush_http_writes();
+        try_connect_vm($vm)
+          if !$vm->{sock} && time() >= $vm->{next_try};
     }
     # Graceful SSE closure, then shutdown.
     for my $fd (keys %http_conns) {
@@ -826,7 +942,7 @@ sub start_http_mcp_server {
         last unless keys %http_conns;
         sleep(0.05);
     }
-    close_vm();
+    close_vm($vm, 0);
     debug("shutdown complete");
 }
 start_http_mcp_server() unless caller;

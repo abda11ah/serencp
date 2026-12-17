@@ -1,18 +1,21 @@
 # serencp — QEMU serial console MCP server
 
 `serencp.pl` is a Perl (core modules only) MCP server that gives an LLM
-fast, paginated-free access to a QEMU VM's serial console. It connects
-to QEMU over a plain TCP socket (`IO::Socket::INET`) and exposes a small
-request/response tool surface over HTTP `POST /mcp`.
+fast, paginated-free access to a QEMU VM's serial console. One instance
+serves exactly one VM: to drive several VMs, run one serencp instance
+per VM (e.g. each sub-agent launches its own with its VM's `--vmport`
+and a unique `--listenport`). It connects to QEMU over a plain TCP
+socket (`IO::Socket::INET`) and exposes a small request/response tool
+surface over HTTP `POST /mcp`.
 
 It implements **only** MCP protocol version **2026-07-28** (stateless):
 no `initialize`, no `Mcp-Session-Id`, no legacy compatibility shims.
 
 ## Architecture: TCP socket only, no PTY, no Telnet
 
-- The server connects **only** to QEMU via a TCP socket
-  (`127.0.0.1:<port>`, default `4555`) using `IO::Socket::INET` (core
-  Perl). That is all it needs.
+- The server connects **only** to its one QEMU via a TCP socket
+  (`<vm-host>:<port>`, default `127.0.0.1:4555`) using
+  `IO::Socket::INET` (core Perl). That is all it needs.
 - QEMU manages its own virtual UART and exposes a raw byte stream via `-serial tcp::<port>,server,nowait`.
 - **No Telnet anywhere in the QEMU command line.** Do not pass any
   Telnet serial/monitor option (e.g. `-serial telnet:...`,
@@ -33,26 +36,40 @@ qemu-system-x86_64 \
 ```
 
 `-serial tcp::4555,server,nowait` must use the same port given to
-`serencp.pl` with `--port` (next section). For a disk-based Alpine
+`serencp.pl` with `--vmport` (next section). For a disk-based Alpine
 image instead of `-kernel/-initrd`, pass `-drive ...` and boot from
 disk; the serial option stays the same, and explicitly **no Telnet**
-option is added anywhere.
+option is added anywhere. For multiple VMs, run one QEMU process and
+one serencp instance per VM, each pair with matching serial port
+(`-serial tcp::<port>,server,nowait` ↔ `--vmport=<port>`) and a distinct
+MCP `--listenport` per serencp instance.
+
+
+```sh
+qemu-system-x86_64 -m 512 -display none \
+  -kernel vmlinuz-virt -initrd initramfs-virt \
+  -append "console=ttyS0 modules=loop,squashfs,sd-mod,usb-storage" \
+  -cdrom alpine-virt-<version>-x86_64.iso \
+  -serial tcp::4555,server,nowait -enable-kvm   # drop -enable-kvm if unavailable
+```
 
 ## Port configuration
 
 There are two different ports; do not confuse them:
 
-- **VM serial port** — `--port=4555`, parsed with `GetOptions` when
+- **VM serial port** — `--vmport=4555`, parsed with `GetOptions` when
   the MCP client launches the server. This launch argument is the
-  single source of truth for VM serial port selection.
-- **MCP HTTP listen port** — `--http-port=8080` (default `8080`),
+  single source of truth for VM serial port selection. One instance
+  serves one VM; there is no multi-VM mode and no `vm_name` tool
+  argument.
+- **MCP HTTP listen port** — `--listenport=8080` (default `8080`),
   where clients `POST /mcp`.
 
-- `--port` **given**: only that exact VM port is ever used. There is
-  **no automatic port switching** — if nothing listens there, tools
-  report "not connected" (and `read` returns `""`) instead of silently
-  talking to a different VM.
-- `--port` **omitted**: on (re)connect the server probes
+- `--vmport` **given**: only that exact VM port is ever used. There
+  is **no automatic port switching** — if nothing listens there, tools
+  report "not connected" (and `read` returns `""` after its wait)
+  instead of silently talking to a different VM.
+- `--vmport` **omitted**: on (re)connect the server probes
   `4555, 4556, …, 4564` in order and uses the first port that accepts
   a TCP connection. This covers the common case where QEMU itself
   fell back to `4556` because `4555` was already occupied.
@@ -91,6 +108,10 @@ is destructive:
 Command input is terminated with `\n` (both by `exec` and by
 `write(append_newline=true)`); use raw `write` with `\r` if a guest
 specifically wants CR.
+
+The ceiling notice above is exact, e.g.
+`[⚠️ Buffer full: only the last 5000 lines are shown]`
+(or `…only the last 262144 bytes are shown` for the byte cap).
 
 ### `resources/read` (kept, single consumption path)
 
@@ -132,7 +153,7 @@ applicable. Responding to legacy `initialize` is an error.
 
 Long-lived SSE replaces the old `GET /mcp` stream: send
 `POST /mcp` with `Mcp-Method: subscriptions/listen`,
-`Accept: text/event-stream`, and
+`Accept: text/event-stream`, and e.g.
 `params.notifications.resourceSubscriptions: ["vm://serial/output"]`.
 The server replies with a chunked `text/event-stream` and pushes
 `notifications/resources/updated` (with
@@ -148,9 +169,13 @@ a graceful `subscriptions/listen` completion result.
 ## Running
 
 ```sh
-perl serencp.pl --port=4555            # MCP HTTP on 127.0.0.1:8080
-perl serencp.pl --port=4555 --http-port=18080
+perl serencp.pl --vmport=4555            # MCP HTTP on 127.0.0.1:8080
+perl serencp.pl --vmport=4555 --listenport=18080
 perl serencp.pl                        # auto-probe VM ports 4555..4564
+
+# Two VMs = two independent instances (one VM per instance):
+perl serencp.pl --vmport=4555 --listenport=18081 &
+perl serencp.pl --vmport=4556 --listenport=18082 &
 ```
 
 Example `server/discover` exchange:
@@ -190,9 +215,11 @@ systemctl --user daemon-reload
 systemctl --user enable --now serencp
 ```
 
-(With the unit exactly as above, `--port` is omitted and the VM
+(With the unit exactly as above, `--vmport` is omitted and the VM
 serial port is auto-probed from 4555 upward. To pin it, change
-`ExecStart` to `ExecStart=/usr/bin/perl /path/to/serencp/serencp.pl --port=4555`.)
+`ExecStart` to `ExecStart=/usr/bin/perl /path/to/serencp/serencp.pl --vmport=4555`.
+For several VMs, run one service instance per VM with its own
+`--vmport` and `--listenport`.)
 
 ## Testing with `mockvm.pl`
 
@@ -201,17 +228,29 @@ lines, login prompt, periodic hellos) — no QEMU needed:
 
 ```sh
 perl mockvm.pl --port 4555 &
-perl serencp.pl --port=4555 --http-port=8080
+perl serencp.pl --vmport=4555 --listenport=8080
 curl -s localhost:8080/mcp -H 'MCP-Protocol-Version: 2026-07-28' \
   -H 'Mcp-Method: tools/list' -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}'
 ```
 
+For several VMs, run one mock + one serencp per VM (the deployment
+model used by sub-agents):
+
+```sh
+perl mockvm.pl --port 4555 & perl serencp.pl --vmport=4555 --listenport=18081 &
+perl mockvm.pl --port 4556 & perl serencp.pl --vmport=4556 --listenport=18082 &
+```
+
+
 ## Limitations
 
-- Single-threaded event loop: while `exec`/`read` waits (up to its
-  timeout) other HTTP requests wait too, and SSE notifications are
-  flushed between VM reads. Fine for one MCP client driving one VM.
-- One VM serial connection at a time; `exec`'s prompt must appear at
-  the end of the output (it usually does: a shell prompt doesn't end
-  with a newline).
+- One async event-loop process per VM: concurrent HTTP clients on
+  the same VM are multiplexed (an `exec` wait is a per-request state
+  machine completed by data/timer events, so it does not block other
+  requests on that VM), but there is no multi-process CPU parallelism
+  within one instance — fine for I/O-bound serial consoles.
+- Concurrent `exec`/`read` calls on the same VM share its output
+  stream (the earlier registrant wins complete drains).
+- `exec`'s prompt must appear at the end of the output (it usually
+  does: a shell prompt doesn't end with a newline).
