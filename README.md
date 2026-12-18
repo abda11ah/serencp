@@ -98,10 +98,10 @@ for required arguments, `[optional]` for optional arguments, and
 
 | Tool | Usage | Behaviour |
 |---|---|---|
-| `start` | `start <vm_name> [port]` | Creates an isolated session and connects/reconnects to the configured VM host and selected serial port. `port` is 1–65535; omitting it uses `--vm-port`, else probes 4555…60000. Returns `structuredContent` `{vm_name, connected, port}`; a started but not-yet-connected session is not an error (`connected: false`, reconnect is automatic). |
-| `stop` | `stop <vm_name>` | Closes the socket, completes pending operations (a pending `write` fails, a pending `exec` completes with `timed_out: true`), and removes the session and its buffers. |
-| `exec` | `exec <vm_name> <command> [timeout_ms]` | Requires a connected socket. `timeout_ms` is an integer ≥ 0 (default `5000`). Drains stale output, sends `command\n`, waits until the fixed shell prompt (`[$#>] ` at the end of output) or timeout. Returns output with echoed command and prompt stripped, plus `structuredContent` `{timed_out}`. |
-| `write` | `write <vm_name> <input\|text> [--append_newline=true\|false]` | Requires a connected socket. `text` is an accepted alias for `<input>`. Drains unread output, then sends raw characters without waiting for a prompt; the send itself has a 10 s internal timeout. `--append_newline` defaults to `false`. Returns `written N byte(s)`. |
+| `start` | `start <vm_name> [port]` | Creates an isolated session and starts a non-blocking connect/reconnect to the configured VM host and selected serial port. `port` is 1–65535; omitting it uses `--vm-port`, else probes 4555…60000. Returns `structuredContent` `{vm_name, connected, connecting, port}`; a started but not-yet-connected session is not an error (`connected: false`, `connecting: true` while the connect is in flight, automatic reconnect continues). No synchronous connect wait is done. |
+| `stop` | `stop <vm_name>` | Closes the socket, cancels any in-flight connect, completes pending operations (a pending `write` fails, a pending `exec` completes with `timed_out: true`), and removes the session and its buffers. |
+| `exec` | `exec <vm_name> <command> [timeout_ms]` | `timeout_ms` is an integer ≥ 0 (default `5000`). If the session is still connecting or reconnecting, the request stays pending and is sent as soon as the connection succeeds (or completes with `timed_out: true` at the deadline). Once connected it drains stale output, sends `command\n`, waits until the fixed shell prompt (`[$#>] ` at the end of output) or timeout. Returns output with echoed command and prompt stripped, plus `structuredContent` `{timed_out}`. |
+| `write` | `write <vm_name> <input\|text> [--append_newline=true\|false]` | `text` is an accepted alias for `<input>`. If the session is still connecting or reconnecting, the request stays pending and is sent as soon as the connection succeeds (10 s internal deadline; timeout is an `isError` result). Once connected it drains unread output, then sends raw characters without waiting for a prompt. `--append_newline` defaults to `false`. Returns `written N byte(s)`. |
 | `read` | `read <vm_name> [wait_ms] [tail] [until] [idle_gap_ms]` | `wait_ms` is an integer ≥ 0 (default `1000`), `tail` an integer ≥ 0 (default `0`), `until` a literal string, `idle_gap_ms` an integer ≥ 0 (default `0`). By default returns immediately if the buffer already has data or `wait_ms` is `0`, otherwise waits for the first byte up to `wait_ms`. With `until`, completes as soon as buffered output contains that literal substring. With `idle_gap_ms`, completes once buffered output is non-empty and no new bytes arrive for that many ms (quiet-period coalescing). If both are given, the earliest stop condition wins; `wait_ms` is always the hard ceiling and a timeout returns whatever accumulated. Returns and clears the whole session buffer; `tail` only trims what is returned to the last N lines. |
 
 For boot/login prompt waits, e.g.
@@ -110,8 +110,9 @@ banner in one call instead of one call per arriving chunk.
 
 Argument validation failures (`<vm_name>`, `[port]`, `[timeout_ms]`,
 `[wait_ms]`, `[tail]`, `[until]`, `[idle_gap_ms]`, missing `<command>`/`<input>`,
-unknown session, disconnected socket) are reported in-band as `isError: true`
-so the LLM can self-correct; unknown tools still return JSON-RPC `-32602`.
+unknown session) are reported in-band as `isError: true` so the LLM can
+self-correct; unknown tools still return JSON-RPC `-32602`. `exec`/`write`
+while disconnected wait as pending requests instead of failing immediately.
 
 Command input is terminated with `\n` (both by `exec <vm_name> <command>`
 and by `write <vm_name> <input> [--append_newline=true]`); use raw `write`
@@ -128,7 +129,7 @@ The ceiling notice above is exact, e.g.
 | URI | mimeType | Semantics |
 |---|---|---|
 | `vm://<vm_name>/output` (one per active session) | `text/plain` | Unread serial console output. `resources/read` drains exactly the same per-session buffer as `read` — **reading consumes it**. |
-| `vm://<vm_name>/status` (one per active session) and `vm://_all_/status` (always available) | `application/json` | **Non-destructive** status snapshot: connection state (`connected`, `configured_port`, `connected_port`), buffer size (`bytes`/`lines`/`truncated`), pending operations (`exec`/`read`/`write` counts, next deadline), SSE subscriptions, and for `_all_` the server version/listen address/buffer caps plus all sessions. Reading consumes nothing. |
+| `vm://<vm_name>/status` (one per active session) and `vm://_all_/status` (always available) | `application/json` | **Non-destructive** status snapshot: connection state (`connected`, `connecting`, `connecting_port`, `configured_port`, `connected_port`), buffer size (`bytes`/`lines`/`truncated`), pending operations (`exec`/`read`/`write` counts, next deadline), SSE subscriptions, and for `_all_` the server version/listen address/buffer caps plus all sessions. Reading consumes nothing. |
 
 Both return `ttlMs: 0` / `cacheScope: "private"` (per-request refetch).
 Unknown URIs (e.g. `vm://ghost/status` for a session that was never
