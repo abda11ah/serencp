@@ -213,7 +213,7 @@ Mcp-Method: server/discover
  "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}
 ```
 
-## systemd user service
+## as a systemd user service
 
 ```ini
 [Unit]
@@ -239,6 +239,39 @@ systemctl --user enable --now serencp
 The single service listens on port 8080; create and remove VM sessions
 through `start` and `stop` tool calls. `--vm-port` may optionally set
 the default port used when `start` omits `port`.
+
+## as a dinit / dinitctl service
+
+Dinit (`dinit` + `dinitctl`) is a portable service supervisor usable as
+system init. Service descriptions are named files in `/etc/dinit.d/`.
+
+Create `/etc/dinit.d/serencp` (as root):
+
+```ini
+type = process
+command = /usr/bin/perl /path/to/serencp/serencp.pl --listen=8080
+working-dir = /path/to/serencp
+restart = on-failure
+depends-on = network.target
+```
+
+```sh
+dinitctl enable serencp    # start now and add it to the boot service
+dinitctl start serencp     # start without enabling it at boot
+dinitctl status serencp
+dinitctl stop serencp      # stops it and inhibits automatic restart
+dinitctl release serencp   # clears the active mark, stops if nothing depends on it
+dinitctl list              # shows serencp as {+} running or {-} stopped
+```
+
+`type = process` is required for `restart = on-failure` to apply (only the
+service process itself is supervised); `restart = on-failure` restarts on a
+non-zero exit or signal termination, while a `dinitctl stop` request
+inhibits the automatic restart.
+
+As with the systemd unit, the single service listens on port 8080; create
+and remove VM sessions through `start` and `stop` tool calls. `--vm-port`
+may optionally set the default port used when `start` omits `port`.
 
 ## Testing with `mockvm.pl`
 
