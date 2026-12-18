@@ -84,15 +84,25 @@ is destructive:
 
 ### Tools
 
-All tools require `vm_name`; `start` creates the session.
+All tools except `start` require an existing `vm_name`; `start` creates the
+session. A `vm_name` must be 1–64 safe ASCII characters matching
+`[A-Za-z0-9][A-Za-z0-9_.-]{0,63}` (a duplicate name on `start` or an
+unknown name on any other tool is reported in-band with `isError: true`).
+Calling `read`/`write`/`exec` for a VM that was never started returns
+`Bridge not started for VM <name>, use start tool to start it`.
 
 | Tool | Arguments | Behaviour |
 |---|---|---|
-| `start` | `vm_name` (required), `port` (optional) | Creates an isolated session and connects/reconnects to the configured VM host and selected serial port. A duplicate name is an error. |
-| `stop` | `vm_name` (required) | Closes the socket, completes pending operations and removes the session and its buffers. |
-| `exec` | `vm_name`, `command` (required), `timeout_ms` (default `5000`) | Drains stale output, sends `command\n`, waits until the fixed shell prompt (`[$#>] ` at the end of output) or timeout. Returns output with echoed command and prompt stripped. |
-| `write` | `vm_name`, `input` (required), `append_newline` (default `false`) | Sends raw characters without waiting for a prompt. Drains unread output first. |
-| `read` | `vm_name`, `wait_ms` (default `1000`), `tail` (default `0`) | Waits for output, returns and clears the session buffer. |
+| `start` | `vm_name` (required), `port` (1–65535, optional) | Creates an isolated session and connects/reconnects to the configured VM host and selected serial port. Omitting `port` uses `--vm-port`, else probes 4555…60000. Returns `structuredContent` `{vm_name, connected, port}`; a started but not-yet-connected session is not an error (`connected: false`, reconnect is automatic). |
+| `stop` | `vm_name` (required) | Closes the socket, completes pending operations (a pending `write` fails, a pending `exec` completes with `timed_out: true`), and removes the session and its buffers. |
+| `exec` | `vm_name`, `command` (required), `timeout_ms` (integer ≥ 0, default `5000`) | Requires a connected socket. Drains stale output, sends `command\n`, waits until the fixed shell prompt (`[$#>] ` at the end of output) or timeout. Returns output with echoed command and prompt stripped, plus `structuredContent` `{timed_out}`. |
+| `write` | `vm_name`, `input` (required; `text` accepted as alias), `append_newline` (boolean, default `false`) | Requires a connected socket. Drains unread output, then sends raw characters without waiting for a prompt; the send itself has a 10 s internal timeout. Returns `written N byte(s)`. |
+| `read` | `vm_name`, `wait_ms` (integer ≥ 0, default `1000`), `tail` (integer ≥ 0, default `0`) | Returns immediately if the buffer already has data or `wait_ms` is `0`, otherwise waits up to `wait_ms`. Returns and clears the whole session buffer; `tail=N` only trims what is returned to the last N lines. |
+
+Argument validation failures (`vm_name`, `port`, `timeout_ms`, `wait_ms`,
+`tail`, missing `command`/`input`, unknown session, disconnected socket)
+are reported in-band as `isError: true` so the LLM can self-correct;
+unknown tools still return JSON-RPC `-32602`.
 
 Command input is terminated with `\n` (both by `exec` and by
 `write(append_newline=true)`); use raw `write` with `\r` if a guest
@@ -102,11 +112,21 @@ The ceiling notice above is exact, e.g.
 `[⚠️ Buffer full: only the last 5000 lines are shown]`
 (or `…only the last 262144 bytes are shown` for the byte cap).
 
-### `resources/read` (kept, single consumption path)
+### `resources/read` (two URI families, one consumption path)
 
-`resources/list` exposes `vm://<vm_name>/output` for each active session.
-`resources/read` drains exactly the same per-session buffer as `read`,
-with `ttlMs: 0` / `cacheScope: "private"` because content is consumed.
+`resources/list` exposes two resource families:
+
+| URI | mimeType | Semantics |
+|---|---|---|
+| `vm://<vm_name>/output` (one per active session) | `text/plain` | Unread serial console output. `resources/read` drains exactly the same per-session buffer as `read` — **reading consumes it**. |
+| `vm://<vm_name>/status` (one per active session) and `vm://_all_/status` (always available) | `application/json` | **Non-destructive** status snapshot: connection state (`connected`, `configured_port`, `connected_port`), buffer size (`bytes`/`lines`/`truncated`), pending operations (`exec`/`read`/`write` counts, next deadline), SSE subscriptions, and for `_all_` the server version/listen address/buffer caps plus all sessions. Reading consumes nothing. |
+
+Both return `ttlMs: 0` / `cacheScope: "private"` (per-request refetch).
+Unknown URIs (e.g. `vm://ghost/status` for a session that was never
+started) return JSON-RPC `-32601` `Resource not found`. The sentinel name
+`_all_` is reserved and cannot be used as a `vm_name`. Status resources are
+**not subscribable**: a `subscriptions/listen` filter containing a
+`/status` URI is rejected with HTTP 400.
 
 ## Communication diagram: Client MCP ↔ serencp bridge ↔ VM serial
 

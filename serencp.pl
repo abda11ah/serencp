@@ -14,7 +14,7 @@ use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK);
 use Errno qw(EAGAIN EWOULDBLOCK EINTR);
 use Getopt::Long;
 use Time::HiRes qw(sleep time);
-our $VERSION           = "0.3.0";
+our $VERSION           = "0.4.0";
 our $PROTOCOL_VERSION  = "2026-07-28";
 our $PROMPT_END_RE     = qr/(?:[\$#>] )(?:[ \t\r\n]|\x1b\[[0-9;]*[A-Za-z])*\z/s;
 our $MAX_BUFFER_LINES  = 5000;
@@ -60,14 +60,15 @@ our $running     = 1;
 sub vm_uri { return "vm://$_[0]{name}/output"; }
 sub valid_vm_name {
     my ($name) = @_;
-    return defined($name) && !ref($name) && $name =~ /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+    return defined($name) && !ref($name) && $name ne '_all_'
+      && $name =~ /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 }
 sub session_for_args {
     my ($args, $tool) = @_;
     my $name = $args->{vm_name};
     return (undef, "$tool: 'vm_name' (string) is required")
       unless valid_vm_name($name);
-    return (undef, "$tool: unknown VM session '$name'; call start first")
+    return (undef, "Bridge not started for VM $name, use start tool to start it")
       unless exists $sessions{$name};
     return ($sessions{$name}, undef);
 }
@@ -81,7 +82,10 @@ sub create_session {
     $sessions{$name} = $vm;
     return $vm;
 }
-sub debug { print STDERR "[serencp $$] $_[0]\n"; }
+sub debug {
+    my $ts = strftime("%Y-%m-%d %H:%M:%S", localtime(int(time())));
+    print STDERR "[$ts serencp $$] $_[0]\n";
+}
 sub set_nonblocking {
     my ($fh) = @_;
     my $flags = fcntl($fh, F_GETFL, 0);
@@ -186,6 +190,67 @@ sub close_vm {
     $vm->{next_try}       = time() + 0.5;
     debug("VM serial connection closed; will reconnect");
     fail_vm_pendings($vm) if $fail_pendings;
+}
+# --- non-destructive status snapshot (read-only: no connect, no drain) -------
+# Reads only in-memory state (%sessions, %pending, %http_conns); never calls
+# try_connect_vm() (blocking, 2s timeout per probed port) nor buffer_drain()
+# (destructive).
+sub vm_status_obj {
+    my ($vm) = @_;
+    my %by_kind = (exec => 0, read => 0, write => 0);
+    my $count   = 0;
+    my $deadline;
+    for my $p (pendings_for_vm($vm)) {
+        next unless exists $pending{$p->{fd}};
+        $count++;
+        $by_kind{ $p->{kind} }++;
+        $deadline = $p->{deadline} if !defined $deadline
+                                   || $p->{deadline} < $deadline;
+    }
+    my $subs = grep {
+        $_->{sse} && grep { $_ eq vm_uri($vm) } @{ $_->{resource_subscriptions} // [] }
+    } values %http_conns;
+    my $buf = $vm->{buffer} // '';
+    my $lines = () = $buf =~ /\n/g;
+    $lines++ if length $buf && substr($buf, -1) ne "\n";
+    return {
+        name            => $vm->{name},
+        host            => $vm->{host},
+        configured_port => $vm->{port},
+        connected_port  => $vm->{connected_port},
+        connected       => JSON::PP::true,
+        buffer          => { bytes => length($buf), lines => $lines,
+                             truncated => length($vm->{truncated} // '')
+                                          ? $vm->{truncated} : undef },
+        outbuf_pending_bytes => length($vm->{outbuf} // ''),
+        pending         => { count => $count, by_kind => \%by_kind,
+                             next_deadline_ms =>
+                               defined $deadline
+                                 ? int(($deadline - time()) * 1000) : undef },
+        subscriptions   => $subs,
+    };
+}
+sub all_status_obj {
+    return {
+        server => {
+            version     => $VERSION,
+            protocol    => $PROTOCOL_VERSION,
+            listen      => "$HTTP_HOST:$HTTP_PORT",
+            vm_host     => $VM_HOST,
+            buffer_caps => { max_lines => $MAX_BUFFER_LINES,
+                             max_bytes => $MAX_BUFFER_BYTES },
+        },
+        sessions      => scalar(keys %sessions),
+        connected     => scalar(grep { $_->{sock} } values %sessions),
+        pending_total => scalar(values %pending),
+        vms           => [ map { vm_status_obj($_) }
+                           sort { $a->{name} cmp $b->{name} } values %sessions ],
+    };
+}
+sub encode_status_json {
+    my ($obj) = @_;
+    my $j = JSON::PP->new->canonical(1)->allow_nonref;
+    return $j->encode($obj);
 }
 # Read available bytes (non-blocking, bounded), queue a coalesced
 # subscription notification, and run pending-request checks.
@@ -596,8 +661,13 @@ sub handle_request {
             instructions =>
               "One serencp server multiplexes independent VM serial sessions. "
               . "Call start(vm_name, port?) before exec/read/write and stop(vm_name) "
-              . "to remove a session. Resources use vm://<vm_name>/output; reads "
-              . "consume buffered output and subscription notifications contain the resource URI.",
+              . "to remove a session. Resources come in two families: "
+              . "vm://<vm_name>/output (unconsumed serial console output; reading "
+              . "CONSUMES it) and vm://<vm_name>/status plus vm://_all_/status "
+              . "(non-destructive status snapshots as application/json: connection "
+              . "state, buffer size, pending operations; reading consumes nothing "
+              . "and status resources are not subscribable). Subscription "
+              . "notifications contain the resource URI only.",
             ttlMs => 60000, cacheScope => "public",
         });
     }
@@ -629,8 +699,17 @@ sub handle_request {
         my @resources = map {
             { uri => vm_uri($sessions{$_}), name => "VM $_ serial console output",
               description => "Unread QEMU serial console output for session $_. Reading consumes it.",
-              mimeType => "text/plain" }
+              mimeType => "text/plain" },
+            { uri => "vm://$_/status", name => "VM $_ status",
+              description => "Non-destructive status snapshot for session $_ (connection, buffer size, pending ops). Reading does not consume anything.",
+              mimeType => "application/json" }
         } sort keys %sessions;
+        push @resources, {
+            uri        => "vm://_all_/status",
+            name       => "All VMs status",
+            description => "Non-destructive status snapshot of the server and every session. Reading does not consume anything.",
+            mimeType   => "application/json",
+        };
         return result_obj($id, { resources => \@resources,
                                   ttlMs => 0, cacheScope => "private" });
     }
@@ -640,6 +719,23 @@ sub handle_request {
         my $uri = $params->{uri};
         return jsonrpc_error($id, MCP_INVALID_PARAMS, "Invalid params: uri required")
           unless defined $uri && length($uri);
+        # Non-destructive status resources: read-only snapshot, no pump, no drain.
+        if ($uri eq 'vm://_all_/status') {
+            return result_obj($id, {
+                contents => [{ uri => $uri, mimeType => "application/json",
+                               text => encode_status_json(all_status_obj()) }],
+                ttlMs => 0, cacheScope => "private",
+            });
+        }
+        if ($uri =~ m{^vm://([A-Za-z0-9][A-Za-z0-9_.-]{0,63})/status$}) {
+            return jsonrpc_error($id, MCP_METHOD_NOT_FOUND, "Resource not found: $uri")
+              unless exists $sessions{$1};
+            return result_obj($id, {
+                contents => [{ uri => $uri, mimeType => "application/json",
+                               text => encode_status_json(vm_status_obj($sessions{$1})) }],
+                ttlMs => 0, cacheScope => "private",
+            });
+        }
         return jsonrpc_error($id, MCP_METHOD_NOT_FOUND, "Resource not found: $uri")
           unless $uri =~ m{^vm://([A-Za-z0-9][A-Za-z0-9_.-]{0,63})/output$}
               && exists $sessions{$1};
@@ -819,6 +915,15 @@ sub start_sse_subscription {
     my $filter = ref($params->{notifications}) eq 'HASH' ? $params->{notifications} : {};
     my $subs   = ref($filter->{resourceSubscriptions}) eq 'ARRAY'
                  ? $filter->{resourceSubscriptions} : [];
+    # Status resources change constantly (buffer size, pending ops) and are
+    # never pushed: explicitly reject status URIs with a plain 400 response.
+    if (grep { m{/status$} || $_ eq 'vm://_all_/status' } @$subs) {
+        queue_json_response($fd, 400, jsonrpc_error(
+            $payload->{id}, MCP_INVALID_REQUEST,
+            "Invalid Request: status resources are not subscribable "
+            . "(use resources/read vm://<vm_name>/status or vm://_all_/status)"), 1);
+        return;
+    }
     my $conn = $http_conns{$fd};
     $conn->{sse}                      = 1;
     $conn->{sub_id}                   = $payload->{id};
