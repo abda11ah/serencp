@@ -51,9 +51,10 @@ qemu-system-x86_64 -m 512 -display none \
 
 ## Port configuration
 
-- **VM serial port** — supply `port` to `start`. If omitted, the server
-  uses optional `--vm-port` as the default; otherwise it probes
-  available ports from `4555` through `60000` on connect/reconnect.
+- **VM serial port** — supply the optional `[port]` argument to
+  `start <vm_name> [port]`. If `[port]` is omitted, the server uses
+  optional `--vm-port` as the default; otherwise it probes available
+  ports from `4555` through `60000` on connect/reconnect.
 - **MCP HTTP listen port** — `--listen=8080` (default `8080`), where
   clients `POST /mcp`.
 - VM host is configured once with `--vm-host=127.0.0.1`; `start` does
@@ -84,31 +85,37 @@ is destructive:
 
 ### Tools
 
-All tools except `start` require an existing `vm_name`; `start` creates the
-session. A `vm_name` must be 1–64 safe ASCII characters matching
+All tools except `start` require an existing `<vm_name>`; `start` creates the
+session. A `<vm_name>` must be 1–64 safe ASCII characters matching
 `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}` (a duplicate name on `start` or an
 unknown name on any other tool is reported in-band with `isError: true`).
 Calling `read`/`write`/`exec` for a VM that was never started returns
 `Bridge not started for VM <name>, use start tool to start it`.
 
-| Tool | Arguments | Behaviour |
+Argument notation used here and in the tool descriptions: `<required>`
+for required arguments, `[optional]` for optional arguments, and
+`[--flag=value]` for optional flags with an explicit value.
+
+| Tool | Usage | Behaviour |
 |---|---|---|
-| `start` | `vm_name` (required), `port` (1–65535, optional) | Creates an isolated session and connects/reconnects to the configured VM host and selected serial port. Omitting `port` uses `--vm-port`, else probes 4555…60000. Returns `structuredContent` `{vm_name, connected, port}`; a started but not-yet-connected session is not an error (`connected: false`, reconnect is automatic). |
-| `stop` | `vm_name` (required) | Closes the socket, completes pending operations (a pending `write` fails, a pending `exec` completes with `timed_out: true`), and removes the session and its buffers. |
-| `exec` | `vm_name`, `command` (required), `timeout_ms` (integer ≥ 0, default `5000`) | Requires a connected socket. Drains stale output, sends `command\n`, waits until the fixed shell prompt (`[$#>] ` at the end of output) or timeout. Returns output with echoed command and prompt stripped, plus `structuredContent` `{timed_out}`. |
-| `write` | `vm_name`, `input` (required; `text` accepted as alias), `append_newline` (boolean, default `false`) | Requires a connected socket. Drains unread output, then sends raw characters without waiting for a prompt; the send itself has a 10 s internal timeout. Returns `written N byte(s)`. |
-| `read` | `vm_name`, `wait_ms` (integer ≥ 0, default `1000`), `tail` (integer ≥ 0, default `0`), `until` (literal string, optional), `idle_gap_ms` (integer ≥ 0, default `0`) | By default returns immediately if the buffer already has data or `wait_ms` is `0`, otherwise waits for the first byte up to `wait_ms`. With `until`, completes as soon as buffered output contains that literal substring. With `idle_gap_ms`, completes once buffered output is non-empty and no new bytes arrive for that many ms (quiet-period coalescing). If both are given, the earliest stop condition wins; `wait_ms` is always the hard ceiling and a timeout returns whatever accumulated. Returns and clears the whole session buffer; `tail=N` only trims what is returned to the last N lines. |
+| `start` | `start <vm_name> [port]` | Creates an isolated session and connects/reconnects to the configured VM host and selected serial port. `port` is 1–65535; omitting it uses `--vm-port`, else probes 4555…60000. Returns `structuredContent` `{vm_name, connected, port}`; a started but not-yet-connected session is not an error (`connected: false`, reconnect is automatic). |
+| `stop` | `stop <vm_name>` | Closes the socket, completes pending operations (a pending `write` fails, a pending `exec` completes with `timed_out: true`), and removes the session and its buffers. |
+| `exec` | `exec <vm_name> <command> [timeout_ms]` | Requires a connected socket. `timeout_ms` is an integer ≥ 0 (default `5000`). Drains stale output, sends `command\n`, waits until the fixed shell prompt (`[$#>] ` at the end of output) or timeout. Returns output with echoed command and prompt stripped, plus `structuredContent` `{timed_out}`. |
+| `write` | `write <vm_name> <input\|text> [--append_newline=true\|false]` | Requires a connected socket. `text` is an accepted alias for `<input>`. Drains unread output, then sends raw characters without waiting for a prompt; the send itself has a 10 s internal timeout. `--append_newline` defaults to `false`. Returns `written N byte(s)`. |
+| `read` | `read <vm_name> [wait_ms] [tail] [until] [idle_gap_ms]` | `wait_ms` is an integer ≥ 0 (default `1000`), `tail` an integer ≥ 0 (default `0`), `until` a literal string, `idle_gap_ms` an integer ≥ 0 (default `0`). By default returns immediately if the buffer already has data or `wait_ms` is `0`, otherwise waits for the first byte up to `wait_ms`. With `until`, completes as soon as buffered output contains that literal substring. With `idle_gap_ms`, completes once buffered output is non-empty and no new bytes arrive for that many ms (quiet-period coalescing). If both are given, the earliest stop condition wins; `wait_ms` is always the hard ceiling and a timeout returns whatever accumulated. Returns and clears the whole session buffer; `tail` only trims what is returned to the last N lines. |
 
-For boot/login prompt waits, e.g. `read {vm_name, wait_ms: 60000, until: "login:"}` returns the whole banner in one call instead of one call per arriving chunk.
+For boot/login prompt waits, e.g.
+`read <vm_name> [wait_ms=60000] [until="login:"]` returns the whole
+banner in one call instead of one call per arriving chunk.
 
-Argument validation failures (`vm_name`, `port`, `timeout_ms`, `wait_ms`,
-`tail`, `until`, `idle_gap_ms`, missing `command`/`input`, unknown session, disconnected socket)
-are reported in-band as `isError: true` so the LLM can self-correct;
-unknown tools still return JSON-RPC `-32602`.
+Argument validation failures (`<vm_name>`, `[port]`, `[timeout_ms]`,
+`[wait_ms]`, `[tail]`, `[until]`, `[idle_gap_ms]`, missing `<command>`/`<input>`,
+unknown session, disconnected socket) are reported in-band as `isError: true`
+so the LLM can self-correct; unknown tools still return JSON-RPC `-32602`.
 
-Command input is terminated with `\n` (both by `exec` and by
-`write(append_newline=true)`); use raw `write` with `\r` if a guest
-specifically wants CR.
+Command input is terminated with `\n` (both by `exec <vm_name> <command>`
+and by `write <vm_name> <input> [--append_newline=true]`); use raw `write`
+with `\r` if a guest specifically wants CR.
 
 The ceiling notice above is exact, e.g.
 `[⚠️ Buffer full: only the last 5000 lines are shown]`
@@ -217,8 +224,7 @@ completion result.
 perl serencp.pl --listen=8080
 
 # Call start twice against the same server to create independent VM sessions:
-# start {"vm_name":"alpine-a","port":4555}
-# start {"vm_name":"alpine-b","port":4556}
+# start <vm_name> [port]  ->  start alpine-a 4555, then start alpine-b 4556
 ```
 
 Example `server/discover` exchange:
@@ -260,7 +266,7 @@ systemctl --user enable --now serencp
 
 The single service listens on port 8080; create and remove VM sessions
 through `start` and `stop` tool calls. `--vm-port` may optionally set
-the default port used when `start` omits `port`.
+the default port used when `start <vm_name>` omits `[port]`.
 
 ## as a dinit / dinitctl service
 
@@ -295,7 +301,7 @@ restarts the process on failure (non-zero exit or failure signal); a
 
 As with the systemd unit, the single service listens on port 8080; create
 and remove VM sessions through `start` and `stop` tool calls. `--vm-port`
-may optionally set the default port used when `start` omits `port`.
+may optionally set the default port used when `start <vm_name>` omits `[port]`.
 
 ## Testing with `mockvm.pl`
 

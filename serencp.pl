@@ -620,50 +620,50 @@ sub tool_read {
     return { __pending => 1 };
 }
 sub vm_name_property {
-    return { vm_name => { type => "string", description => "Name of a session created by start" } };
+    return { vm_name => { type => "string", description => "Name of a session created by start (required: <vm_name>)" } };
 }
 my %TOOLS = (
     start => {
         title => "Start a VM serial session",
-        description => "Create an isolated session and connect to the configured VM host and selected serial port. Reconnection is automatic.",
+        description => "Usage: start <vm_name> [port]\n\nCreate an isolated session and connect to the configured VM host and selected serial port. Reconnection is automatic.",
         inputSchema => { type => "object", properties => {
-            vm_name => { type => "string", description => "Unique session name" },
-            port => { type => "integer", description => "VM serial port; omitted uses --vm-port or probes available ports from 4555 upward" },
+            vm_name => { type => "string", description => "Unique session name (required: <vm_name>)" },
+            port => { type => "integer", description => "VM serial port (optional: [port]); omitted uses --vm-port or probes available ports from 4555 upward" },
         }, required => ["vm_name"] }, handler => \&tool_start,
     },
     stop => {
         title => "Stop and remove a VM serial session",
-        description => "Close the session, complete its pending operations, and erase its buffers.",
+        description => "Usage: stop <vm_name>\n\nClose the session, complete its pending operations, and erase its buffers.",
         inputSchema => { type => "object", properties => vm_name_property(), required => ["vm_name"] },
         handler => \&tool_stop,
     },
     exec => {
         title => "Execute a command on a VM serial console",
-        description => "Execute command on vm_name and return output through the next shell prompt or timeout.",
+        description => "Usage: exec <vm_name> <command> [timeout_ms]\n\nExecute command on vm_name and return output through the next shell prompt or timeout.",
         inputSchema => { type => "object", properties => {
             %{ vm_name_property() },
-            command => { type => "string", description => "Command to run" },
-            timeout_ms => { type => "integer", description => "Max wait in ms (default: 5000)" },
+            command => { type => "string", description => "Command to run (required: <command>)" },
+            timeout_ms => { type => "integer", description => "Max wait in ms (optional: [timeout_ms], default 5000)" },
         }, required => ["vm_name", "command"] }, handler => \&tool_exec,
     },
     write => {
         title => "Write raw input to a VM serial console",
-        description => "Send raw characters to vm_name without waiting for a prompt; unread output is drained first.",
+        description => "Usage: write <vm_name> <input|text> [--append_newline=true|false]\n\nSend raw characters to vm_name without waiting for a prompt; unread output is drained first. 'text' is an accepted alias for <input>.",
         inputSchema => { type => "object", properties => {
             %{ vm_name_property() },
-            input => { type => "string", description => "Raw input to send" },
-            append_newline => { type => "boolean", description => "Append newline after input" },
+            input => { type => "string", description => "Raw input to send (required: <input>; 'text' accepted as alias)" },
+            append_newline => { type => "boolean", description => "Append newline after input (optional flag: [--append_newline=true|false], default false)" },
         }, required => ["vm_name", "input"] }, handler => \&tool_write,
     },
     read => {
         title => "Read new VM serial console output",
-        description => "Wait for output from vm_name (first byte by default, or until a literal substring / idle quiet gap); returned bytes are consumed from that session's buffer.",
+        description => "Usage: read <vm_name> [wait_ms] [tail] [until] [idle_gap_ms]\n\nWait for output from vm_name (first byte by default, or until a literal substring / idle quiet gap); returned bytes are consumed from that session's buffer.",
         inputSchema => { type => "object", properties => {
             %{ vm_name_property() },
-            wait_ms => { type => "integer", description => "Max wait in ms (default: 1000); hard ceiling even with until/idle_gap_ms" },
-            tail => { type => "integer", description => "Return only last N lines (default: 0 = all)" },
-            until => { type => "string", description => "Complete as soon as this literal substring appears in buffered output" },
-            idle_gap_ms => { type => "integer", description => "Complete once buffered output is non-empty and no new bytes arrive for this many ms" },
+            wait_ms => { type => "integer", description => "Max wait in ms (optional: [wait_ms], default 1000); hard ceiling even with until/idle_gap_ms" },
+            tail => { type => "integer", description => "Return only last N lines (optional: [tail], default 0 = all)" },
+            until => { type => "string", description => "Complete as soon as this literal substring appears in buffered output (optional: [until])" },
+            idle_gap_ms => { type => "integer", description => "Complete once buffered output is non-empty and no new bytes arrive for this many ms (optional: [idle_gap_ms], default 0)" },
         }, required => ["vm_name"] }, handler => \&tool_read,
     },
 );
@@ -696,8 +696,10 @@ sub handle_request {
                        { name => "serencp", version => $VERSION } },
             instructions =>
               "One serencp server multiplexes independent VM serial sessions. "
-              . "Call start(vm_name, port?) before exec/read/write and stop(vm_name) "
-              . "to remove a session. Resources come in two families: "
+              . "Call start <vm_name> [port] before exec <vm_name> <command> [timeout_ms], "
+              . "read <vm_name> [wait_ms] [tail] [until] [idle_gap_ms], or "
+              . "write <vm_name> <input> [--append_newline=true|false]; "
+              . "call stop <vm_name> to remove a session. Resources come in two families: "
               . "vm://<vm_name>/output (unconsumed serial console output; reading "
               . "CONSUMES it) and vm://<vm_name>/status plus vm://_all_/status "
               . "(non-destructive status snapshots as application/json: connection "
