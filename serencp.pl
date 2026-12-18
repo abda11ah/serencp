@@ -218,7 +218,7 @@ sub vm_status_obj {
         host            => $vm->{host},
         configured_port => $vm->{port},
         connected_port  => $vm->{connected_port},
-        connected       => JSON::PP::true,
+        connected       => $vm->{sock} ? JSON::PP::true : JSON::PP::false,
         buffer          => { bytes => length($buf), lines => $lines,
                              truncated => length($vm->{truncated} // '')
                                           ? $vm->{truncated} : undef },
