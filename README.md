@@ -84,7 +84,7 @@ is destructive:
 
 ### Tools
 
-All tools except `start`/`stop` require `vm_name`, created by `start`.
+All tools require `vm_name`; `start` creates the session.
 
 | Tool | Arguments | Behaviour |
 |---|---|---|
@@ -185,7 +185,7 @@ The server replies with a chunked `text/event-stream` and pushes
 `io.modelcontextprotocol/subscriptionId` and `uri` only) as a change
 notification whenever bytes arrive on the VM serial port. It carries
 no resource content: use `read` or `resources/read` to fetch (and
-consume) the output. The three tools remain pure request/response.
+consume) the output. The tools remain pure request/response.
 On shutdown the stream ends with a graceful `subscriptions/listen`
 completion result.
 
@@ -252,8 +252,11 @@ type = process
 command = /usr/bin/perl /path/to/serencp/serencp.pl --listen=8080
 working-dir = /path/to/serencp
 restart = on-failure
-depends-on = network.target
 ```
+
+No network dependency is needed (serencp binds loopback by default); add
+`depends-on: network.target` only on setups that provide that target
+(e.g. Artix/Chimera dinit).
 
 ```sh
 dinitctl enable serencp    # start now and add it to the boot service
@@ -264,10 +267,9 @@ dinitctl release serencp   # clears the active mark, stops if nothing depends on
 dinitctl list              # shows serencp as {+} running or {-} stopped
 ```
 
-`type = process` is required for `restart = on-failure` to apply (only the
-service process itself is supervised); `restart = on-failure` restarts on a
-non-zero exit or signal termination, while a `dinitctl stop` request
-inhibits the automatic restart.
+`restart = on-failure` applies to `process`/`bgprocess` services and
+restarts the process on failure (non-zero exit or failure signal); a
+`dinitctl stop` request inhibits automatic restart.
 
 As with the systemd unit, the single service listens on port 8080; create
 and remove VM sessions through `start` and `stop` tool calls. `--vm-port`
@@ -291,11 +293,13 @@ server, then call `start` for each VM name/port.
 
 ## Limitations
 
-- One async event-loop process per VM: concurrent HTTP clients on
-  the same VM are multiplexed (an `exec` wait is a per-request state
-  machine completed by data/timer events, so it does not block other
-  requests on that VM), but there is no multi-process CPU parallelism
-  within one instance — fine for I/O-bound serial consoles.
+- No limit on the number of VMs/sessions (each adds one TCP socket and
+  its own buffer; bounded in practice by distinct serial ports, OS file
+  descriptors, and RAM). All sessions share one async event-loop
+  process: concurrent HTTP clients are multiplexed (an `exec` wait is a
+  per-request state machine completed by data/timer events, so it does
+  not block other requests), but there is no multi-process CPU
+  parallelism within one instance — fine for I/O-bound serial consoles.
 - Concurrent `exec`/`read` calls on the same VM share its output
   stream (the earlier registrant wins complete drains).
 - `exec`'s prompt must appear at the end of the output (it usually
