@@ -14,7 +14,7 @@ use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK);
 use Errno qw(EAGAIN EWOULDBLOCK EINTR);
 use Getopt::Long;
 use Time::HiRes qw(sleep time);
-our $VERSION           = "0.4.0";
+our $VERSION           = "0.4.1";
 our $PROTOCOL_VERSION  = "2026-07-28";
 our $PROMPT_END_RE     = qr/(?:[\$#>] )(?:[ \t\r\n]|\x1b\[[0-9;]*[A-Za-z])*\z/s;
 our $MAX_BUFFER_LINES  = 5000;
@@ -279,7 +279,14 @@ sub pump_vm_ready {
             next unless exists $pending{$p->{fd}};
             next unless $vm->{sock} || $p->{kind} ne 'write';
             if ($p->{kind} eq 'read') {
-                complete_pending_default($p) if length($vm->{buffer});
+                next unless length($vm->{buffer});
+                $p->{last_data_at} = time();
+                if (defined $p->{until} && length $p->{until}) {
+                    complete_pending_default($p)
+                      if index(safe_text($vm->{buffer}), $p->{until}) >= 0;
+                } elsif (($p->{idle_gap_ms} // 0) == 0) {
+                    complete_pending_default($p);
+                }
             } elsif ($p->{kind} eq 'exec') {
                 next if ($p->{phase} // '') ne 'active';
                 if (length($vm->{buffer})
@@ -424,7 +431,16 @@ sub expire_pendings {
     my $now = time();
     for my $p (sort { $a->{seq} <=> $b->{seq} } values %pending) {
         next unless exists $pending{$p->{fd}};
-        next if $now < $p->{deadline};
+        if ($now < $p->{deadline}) {
+            if ($p->{kind} eq 'read' && ($p->{idle_gap_ms} // 0) > 0) {
+                my $vm = $p->{vm};
+                my $last = $p->{last_data_at} // $now;
+                complete_pending_default($p)
+                  if length($vm->{buffer})
+                     && ($now - $last) >= $p->{idle_gap_ms} / 1000;
+            }
+            next;
+        }
         if ($p->{kind} eq 'write') {
             $p->{result_text}     = "write: timed out sending to VM serial";
             $p->{result_is_error} = 1;
@@ -446,6 +462,9 @@ sub register_pending {
         result_text => $extra{result_text},
         result_is_error => $extra{result_is_error} // 0,
         command => $extra{command},
+        until => $extra{until},
+        idle_gap_ms => $extra{idle_gap_ms} // 0,
+        last_data_at => $extra{last_data_at} // time(),
     };
     $pending{$fd} = $p;
     return $p;
@@ -573,15 +592,30 @@ sub tool_read {
     return tool_result($err, 1) if $err;
     my $wait_ms = defined $args->{wait_ms} ? $args->{wait_ms} : 1000;
     my $tail    = defined $args->{tail}    ? $args->{tail}    : 0;
+    my $until   = defined $args->{until}   ? $args->{until}   : undef;
+    my $idle_gap_ms = defined $args->{idle_gap_ms} ? $args->{idle_gap_ms} : 0;
     return tool_result("read: 'wait_ms' must be a non-negative integer", 1)
       unless "$wait_ms" =~ /^\d+$/;
     return tool_result("read: 'tail' must be a non-negative integer", 1)
       unless "$tail" =~ /^\d+$/;
+    return tool_result("read: 'until' must be a string", 1)
+      if defined $until && ref($until);
+    $until = undef if defined $until && $until eq '';
+    return tool_result("read: 'idle_gap_ms' must be a non-negative integer", 1)
+      unless "$idle_gap_ms" =~ /^\d+$/;
     pump_vm_ready($vm);
-    if (length($vm->{buffer}) || !exists $pending{$fd} && $wait_ms == 0) {
+    if ($wait_ms == 0) {
+        return tool_result(buffer_drain($vm, $tail + 0), 0);
+    }
+    if (!defined $until && $idle_gap_ms == 0 && length $vm->{buffer}) {
+        return tool_result(buffer_drain($vm, $tail + 0), 0);
+    }
+    if (defined $until && length $vm->{buffer}
+        && index(safe_text($vm->{buffer}), $until) >= 0) {
         return tool_result(buffer_drain($vm, $tail + 0), 0);
     }
     register_pending($fd, $id, $vm, 'read', tail => $tail + 0,
+        until => $until, idle_gap_ms => $idle_gap_ms + 0,
         deadline => time() + $wait_ms / 1000);
     return { __pending => 1 };
 }
@@ -623,11 +657,13 @@ my %TOOLS = (
     },
     read => {
         title => "Read new VM serial console output",
-        description => "Wait for output from vm_name; returned bytes are consumed from that session's buffer.",
+        description => "Wait for output from vm_name (first byte by default, or until a literal substring / idle quiet gap); returned bytes are consumed from that session's buffer.",
         inputSchema => { type => "object", properties => {
             %{ vm_name_property() },
-            wait_ms => { type => "integer", description => "Max wait in ms (default: 1000)" },
+            wait_ms => { type => "integer", description => "Max wait in ms (default: 1000); hard ceiling even with until/idle_gap_ms" },
             tail => { type => "integer", description => "Return only last N lines (default: 0 = all)" },
+            until => { type => "string", description => "Complete as soon as this literal substring appears in buffered output" },
+            idle_gap_ms => { type => "integer", description => "Complete once buffered output is non-empty and no new bytes arrive for this many ms" },
         }, required => ["vm_name"] }, handler => \&tool_read,
     },
 );
@@ -1058,7 +1094,14 @@ sub start_http_mcp_server {
             my $left = $at - $now;
             $timeout = $left if $left >= 0 && $left < $timeout;
         };
-        $consider->($_->{deadline}) for values %pending;
+        for my $p (values %pending) {
+            $consider->($p->{deadline});
+            if (($p->{kind} // '') eq 'read'
+                && ($p->{idle_gap_ms} // 0) > 0
+                && length($p->{vm}{buffer})) {
+                $consider->(($p->{last_data_at} // $now) + $p->{idle_gap_ms} / 1000);
+            }
+        }
         for my $vm (values %sessions) {
             $consider->($vm->{notify_at}) if length($vm->{notify_buf});
             $consider->($vm->{next_try}) unless $vm->{sock};

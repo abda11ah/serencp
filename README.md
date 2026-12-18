@@ -97,10 +97,12 @@ Calling `read`/`write`/`exec` for a VM that was never started returns
 | `stop` | `vm_name` (required) | Closes the socket, completes pending operations (a pending `write` fails, a pending `exec` completes with `timed_out: true`), and removes the session and its buffers. |
 | `exec` | `vm_name`, `command` (required), `timeout_ms` (integer ≥ 0, default `5000`) | Requires a connected socket. Drains stale output, sends `command\n`, waits until the fixed shell prompt (`[$#>] ` at the end of output) or timeout. Returns output with echoed command and prompt stripped, plus `structuredContent` `{timed_out}`. |
 | `write` | `vm_name`, `input` (required; `text` accepted as alias), `append_newline` (boolean, default `false`) | Requires a connected socket. Drains unread output, then sends raw characters without waiting for a prompt; the send itself has a 10 s internal timeout. Returns `written N byte(s)`. |
-| `read` | `vm_name`, `wait_ms` (integer ≥ 0, default `1000`), `tail` (integer ≥ 0, default `0`) | Returns immediately if the buffer already has data or `wait_ms` is `0`, otherwise waits up to `wait_ms`. Returns and clears the whole session buffer; `tail=N` only trims what is returned to the last N lines. |
+| `read` | `vm_name`, `wait_ms` (integer ≥ 0, default `1000`), `tail` (integer ≥ 0, default `0`), `until` (literal string, optional), `idle_gap_ms` (integer ≥ 0, default `0`) | By default returns immediately if the buffer already has data or `wait_ms` is `0`, otherwise waits for the first byte up to `wait_ms`. With `until`, completes as soon as buffered output contains that literal substring. With `idle_gap_ms`, completes once buffered output is non-empty and no new bytes arrive for that many ms (quiet-period coalescing). If both are given, the earliest stop condition wins; `wait_ms` is always the hard ceiling and a timeout returns whatever accumulated. Returns and clears the whole session buffer; `tail=N` only trims what is returned to the last N lines. |
+
+For boot/login prompt waits, e.g. `read {vm_name, wait_ms: 60000, until: "login:"}` returns the whole banner in one call instead of one call per arriving chunk.
 
 Argument validation failures (`vm_name`, `port`, `timeout_ms`, `wait_ms`,
-`tail`, missing `command`/`input`, unknown session, disconnected socket)
+`tail`, `until`, `idle_gap_ms`, missing `command`/`input`, unknown session, disconnected socket)
 are reported in-band as `isError: true` so the LLM can self-correct;
 unknown tools still return JSON-RPC `-32602`.
 
