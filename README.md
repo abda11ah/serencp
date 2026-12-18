@@ -113,33 +113,33 @@ with `ttlMs: 0` / `cacheScope: "private"` because content is consumed.
 ```mermaid
 sequenceDiagram
   autonumber
-  actor C as Client (MCP)
-  participant S as serencp.pl (MCP HTTP + event loop)
-  participant V as VM serial (TCP socket)
+  actor C as "Client (MCP)"
+  participant S as "serencp.pl (MCP HTTP + event loop)"
+  participant V as "VM serial (TCP socket)"
 
   Note over C,S: One VM session = one TCP connection + one output buffer
 
   C->>S: POST /mcp tools/call: start{vm_name, port}
-  S->>V: TCP connect to <vm-host>:<port>
+  S->>V: TCP connect to ‹vm-host›:‹port›
   V-->>S: serial bytes
   S->>S: buffer_append(bytes)
   S-->>C: (future) tool responses or SSE notifications
 
   C->>S: POST /mcp tools/call: exec{vm_name, command}
-  S->>S: drain_stale(); queue command + '\n'
+  S->>S: drain_stale() then queue command + '\n'
   S->>V: syswrite(command\n) on VM socket
   V-->>S: echoed command + output + shell prompt
   S->>S: detect prompt regex, strip_exec_noise
   S-->>C: HTTP JSON-RPC response with result content
 
-  C->>S: POST /mcp subscriptions/listen{resourceSubscriptions:[vm://vm/out]}
+  C->>S: POST /mcp subscriptions/listen{resourceSubscriptions:[vm://alpine-a/output]}
   S-->>C: SSE stream starts
 
   V-->>S: new serial bytes arrive
   S->>S: buffer_append + queue notification
   S-->>C: SSE event: notifications/resources/updated (uri only)
 
-  C->>S: POST /mcp resources/read{uri:"vm://vm/out"}
+  C->>S: POST /mcp resources/read{uri:"vm://alpine-a/output"}
   S->>S: buffer_drain()
   S-->>C: HTTP response with consumed output text
 ```

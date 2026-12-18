@@ -535,7 +535,7 @@ my %TOOLS = (
     stop => {
         title => "Stop and remove a VM serial session",
         description => "Close the session, complete its pending operations, and erase its buffers.",
-        inputSchema => { type => "object", properties => vm_name_property() },
+        inputSchema => { type => "object", properties => vm_name_property(), required => ["vm_name"] },
         handler => \&tool_stop,
     },
     exec => {
