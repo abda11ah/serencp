@@ -80,7 +80,6 @@ edit serencp` / a drop-in override) to pass `--listen=8081`:
 
 ```ini
 [Service]
-ExecStart=
 ExecStart=/usr/bin/perl /path/to/serencp/serencp.pl --listen=8081
 ```
 
