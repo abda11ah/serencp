@@ -56,9 +56,49 @@ qemu-system-x86_64 -m 512 -display none \
   optional `--vm-port` as the default; otherwise it probes available
   ports from `4555` through `60000` on connect/reconnect.
 - **MCP HTTP listen port** — `--listen=8080` (default `8080`), where
-  clients `POST /mcp`.
+  clients `POST /mcp`. The port is explicit and fixed: serencp binds
+  exactly the requested port and **does not automatically fall back to
+  8081 or any other port** if `8080` is already in use. A bind failure
+  exits the process with `Cannot listen on <host>:<port>: ...`; under
+  systemd `Restart=on-failure` restarts it on the same port (subject to
+  systemd's start-rate limit), and the unit will not become healthy
+  until the port is free or the unit is reconfigured.
 - VM host is configured once with `--vm-host=127.0.0.1`; `start` does
   not accept arbitrary hosts. The HTTP bind address is `--host`.
+
+### Changing the HTTP listen port
+
+Pick any free TCP port explicitly via `--listen=<port>`, e.g. `8081`:
+
+```sh
+perl serencp.pl --listen=8081
+```
+
+For a systemd user service, change the `ExecStart` line in the unit
+(`~/.config/systemd/user/serencp.service`, or use `systemctl --user
+edit serencp` / a drop-in override) to pass `--listen=8081`:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/perl /path/to/serencp/serencp.pl --listen=8081
+```
+
+Then reload and restart:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart serencp
+systemctl --user status serencp
+```
+
+For dinit, update `command` in `/etc/dinit.d/serencp` to
+`/usr/bin/perl /path/to/serencp/serencp.pl --listen=8081` and run
+`dinitctl restart serencp` (or `stop` then `start`). Clients must then
+POST to the new URL (e.g. `http://127.0.0.1:8081/mcp`); the actual bound
+address:port is also reported in `vm://_all_/status` under
+`server.listen`. Check whether a port is already occupied with
+`ss -ltnp 'sport = :8080'` before choosing it.
 
 ## Buffer and tool semantics: consume-on-read, always flush
 
@@ -242,6 +282,31 @@ Mcp-Method: server/discover
  "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}
 ```
 
+## OpenCode MCP client configuration
+
+Add the `serencp` entry to the `mcp.servers` section of
+`~/.config/opencode/opencode.json` (shown here with only the serencp
+part):
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "serencp": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8080/mcp"
+      }
+    }
+  }
+}
+```
+
+The remote MCP endpoint is the same `POST /mcp` URL serencp serves on
+`--listen`; if you run serencp on another port (see [Changing the HTTP
+listen port](#changing-the-http-listen-port)), update the URL to match
+(e.g. `http://127.0.0.1:8081/mcp`). Restart/reload OpenCode after
+changing the config.
+
 ## as a systemd user service
 
 ```ini
@@ -265,9 +330,12 @@ systemctl --user daemon-reload
 systemctl --user enable --now serencp
 ```
 
-The single service listens on port 8080; create and remove VM sessions
-through `start` and `stop` tool calls. `--vm-port` may optionally set
-the default port used when `start <vm_name>` omits `[port]`.
+By default the single service listens on port 8080; to use another
+port add `--listen=<port>` to `ExecStart` (see [Changing the HTTP listen
+port](#changing-the-http-listen-port)). There is no automatic fallback
+to 8081 if 8080 is busy. Create and remove VM sessions through `start`
+and `stop` tool calls. `--vm-port` may optionally set the default port
+used when `start <vm_name>` omits `[port]`.
 
 ## as a dinit / dinitctl service
 
@@ -300,7 +368,10 @@ dinitctl list              # shows serencp as {+} running or {-} stopped
 restarts the process on failure (non-zero exit or failure signal); a
 `dinitctl stop` request inhibits automatic restart.
 
-As with the systemd unit, the single service listens on port 8080; create
+As with the systemd unit, the single service listens on port 8080 by
+default and has no automatic fallback if that port is busy; change
+`--listen=<port>` in the `command` line to use another port (see
+[Changing the HTTP listen port](#changing-the-http-listen-port)). Create
 and remove VM sessions through `start` and `stop` tool calls. `--vm-port`
 may optionally set the default port used when `start <vm_name>` omits `[port]`.
 
