@@ -54,6 +54,7 @@ use constant {
 	MCP_HEADER_MISMATCH       => -32020,
 	MCP_UNSUPPORTED_VERSION   => -32022,
 	};
+use constant IS_WINDOWS => ($^O eq 'MSWin32');
 # Session state is independent per VM; all sockets share the event loop.
 our %sessions;         # vm_name => { name, host, port, sock, buffers, timers... }
 our %pending;          # http fd => pending tool request state machine
@@ -94,6 +95,10 @@ sub create_session {
 }
 sub set_nonblocking {
 	my ($fh) = @_;
+	if (IS_WINDOWS && ref($fh) && $fh->can('blocking')) {
+		$fh->blocking(0);
+		return;
+	}
 	my $flags = fcntl($fh, F_GETFL, 0);
 	return unless defined $flags;
 	fcntl($fh, F_SETFL, $flags | O_NONBLOCK);
@@ -243,7 +248,7 @@ sub start_connect_vm {
 	if (connect($sock, $sin)) {
 		return complete_connect_vm($vm, $sock, $port);
 	}
-	if ($!{EINPROGRESS}) {
+	if ($!{EINPROGRESS} || $!{EWOULDBLOCK}) {
 		$vm->{connecting_sock}  = $sock;
 		$vm->{connecting_port}  = $port;
 		$vm->{connect_deadline} = $now + $CONNECT_TIMEOUT_S;

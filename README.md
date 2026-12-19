@@ -333,3 +333,4 @@ server, then call `start` for each VM name/port.
   stream (the earlier registrant wins complete drains).
 - `exec`'s prompt must appear at the end of the output (it usually
 does: a shell prompt doesn't end with a newline).
+- Microsoft Windows platform was not tested but could be supported.
